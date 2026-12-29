@@ -343,3 +343,68 @@ fn wrapped_pcm_and_short_source() {
     assert!(tracks[0][1740..].iter().all(|v| *v == 0));
     assert!(q.is_empty());
 }
+
+#[test]
+fn isolated_three_sources_match_combined_export() {
+    let mut mic = Voice::new(VoiceSettings {
+        enabled: false,
+        ..Default::default()
+    });
+    let input = [
+        VecDeque::from(vec![[120, -9]; 1024]),
+        VecDeque::from(vec![[200, -300]; 991]),
+        VecDeque::from(vec![[77, -20]; 1024]),
+    ];
+    for muted in [false, true] {
+        let mut sources = input.clone();
+        let mut with_mix = vec![vec![0; 2048]; 4];
+        route(
+            true,
+            sources.iter_mut().enumerate(),
+            &mut with_mix,
+            [100, 50, 100],
+            muted,
+            &mut mic,
+        );
+        let mut sources = input.clone();
+        let mut solo = vec![vec![111; 2048]; 3];
+        route(
+            false,
+            sources.iter_mut().enumerate(),
+            &mut solo,
+            [100, 50, 100],
+            muted,
+            &mut mic,
+        );
+        assert_eq!(with_mix[1..], solo);
+        assert_eq!(&solo[0][..2], &[120, -9]);
+        assert_eq!(&solo[1][..2], &[100, -150]);
+        assert_eq!(solo[2][0], if muted { 0 } else { 77 });
+        assert_eq!(solo[1][2047], 0);
+        assert!(sources.iter().all(|s| s.is_empty()));
+    }
+}
+
+#[test]
+fn one_pcm_source_uses_identical_data_for_mix_and_solo() {
+    let mut mic = Voice::new(VoiceSettings {
+        enabled: false,
+        ..Default::default()
+    });
+    for gain in [0, 85, 100, 200] {
+        let mut q = VecDeque::from(vec![[30000, -23000]; 1001]);
+        let mut tracks = vec![vec![0; 2048]; 2];
+        route(
+            true,
+            [(0, &mut q)].into_iter(),
+            &mut tracks,
+            [gain; 3],
+            false,
+            &mut mic,
+        );
+        assert_eq!(tracks[0], tracks[1]);
+        assert_eq!(tracks[0][0], pcm(30000 * gain as i32 / 100));
+        assert_eq!(tracks[0][1], pcm(-23000 * gain as i32 / 100));
+        assert_eq!(tracks[0][2047], 0);
+    }
+}

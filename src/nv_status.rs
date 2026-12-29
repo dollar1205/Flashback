@@ -25,6 +25,9 @@ impl Default for Status {
     }
 }
 impl Status {
+    pub fn retry(&self, enabled: bool, vendor: u32, code: i32) -> bool {
+        enabled && vendor == 0x10de && matches!(self.step, 3 | 4) && matches!(code, 8 | 12)
+    }
     pub fn error(&self, cfg: &Settings, code: i32, gpu: &str, (w, h): (u32, u32)) -> String {
         let codec = if cfg.av1 {
             "AV1"
@@ -103,6 +106,23 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_only_for_rejected_profile() {
+        let mut s = Status {
+            step: 3,
+            ..Default::default()
+        };
+        assert!(s.retry(true, 0x10de, 8));
+        assert!(!s.retry(false, 0x10de, 8));
+        assert!(!s.retry(true, 0x1002, 8));
+        for code in [0, 2, 10, 15, 18, 20] {
+            assert!(!s.retry(true, 0x10de, code));
+        }
+        s.step = 4;
+        assert!(s.retry(true, 0x10de, 12));
+        s.step = 5;
+        assert!(!s.retry(true, 0x10de, 12));
+    }
     #[test]
     fn actual_h264_settings_are_reported() {
         assert_eq!(std::mem::size_of::<Status>(), 216);

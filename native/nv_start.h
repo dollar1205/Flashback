@@ -49,12 +49,12 @@ static void fb_nv_inventory(NV_ENCODE_API_FUNCTION_LIST *fn, void *session, FbNv
 }
 
 static NVENCSTATUS fb_nv_preset(NV_ENCODE_API_FUNCTION_LIST *fn, void *session,
-                                GUID codec, GUID preset, NV_ENC_PRESET_CONFIG *c, FbNvStatus *d) {
+                                GUID codec, GUID preset, NV_ENC_TUNING_INFO tuning, NV_ENC_PRESET_CONFIG *c, FbNvStatus *d) {
     fb_nv_inventory(fn, session, d);
     c->version = NV_ENC_PRESET_CONFIG_VER;
     c->presetCfg.version = NV_ENC_CONFIG_VER;
     NVENCSTATUS rc = fn->nvEncGetEncodePresetConfigEx
-        ? fn->nvEncGetEncodePresetConfigEx(session, codec, preset, NV_ENC_TUNING_INFO_LOW_LATENCY, c)
+        ? fn->nvEncGetEncodePresetConfigEx(session, codec, preset, tuning, c)
         : NV_ENC_ERR_INVALID_VERSION;
     return fb_nv_result(fn, session, d, FB_NV_PRESET, rc);
 }

@@ -20,7 +20,7 @@ pub struct Settings {
     pub gop: u32,
     pub seconds: u32,
     pub limit_mb: u32,
-    // off | default | id:<endpoint> | exe:<program> | except:<program>
+    // off | default | id:<endpoint> | exe:<program> | except:<program> | video
     pub sound: [String; 3],
     pub gain: [u32; 3],
     pub mic: crate::voice::VoiceSettings,
@@ -28,6 +28,13 @@ pub struct Settings {
     pub audio_kbps: u32,
     pub folder: PathBuf,
     pub hotkeys: [String; 4],
+    pub extra_keys: [String; 2],
+    pub extra_seconds: [u32; 2],
+    pub organize: bool,
+    pub tracks_only: bool,
+    pub compatible_nvenc: bool,
+    #[serde(skip)]
+    pub game_exe: String,
     pub notify: bool,
     pub startup: bool,
     pub arm_on_launch: bool,
@@ -75,6 +82,7 @@ impl Game {
     pub fn settings(&self, c: &Settings) -> Settings {
         let mut s = c.clone();
         s.games.clear();
+        s.game_exe.clone_from(&self.exe);
         s.fps = self.fps;
         s.kbps = self.kbps;
         s.seconds = self.seconds;
@@ -91,11 +99,13 @@ impl Game {
         s
     }
 }
-pub const ACTIONS: [&str; 4] = [
+pub const ACTIONS: [&str; 6] = [
     "Сохранить клип",
     "Начать / закончить запись",
     "Включить / выключить буфер",
     "Микрофон в записи",
+    "Быстрый клип 1",
+    "Быстрый клип 2",
 ];
 pub fn gpu(n: u32) -> &'static str {
     match n {
@@ -146,6 +156,12 @@ impl Default for Settings {
                 "Ctrl+Shift+F8".into(),
                 "Ctrl+Shift+F7".into(),
             ],
+            extra_keys: Default::default(),
+            extra_seconds: [15, 60],
+            organize: false,
+            tracks_only: false,
+            compatible_nvenc: true,
+            game_exe: String::new(),
             notify: true,
             startup: false,
             arm_on_launch: false,
@@ -164,16 +180,54 @@ impl Settings {
     pub fn use_duplication(&self) -> bool {
         self.monitor_dxgi && !self.source.starts_with("win:")
     }
+    pub fn history_seconds(&self) -> u32 {
+        self.extra_keys
+            .iter()
+            .zip(self.extra_seconds)
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(_, s)| s)
+            .fold(self.seconds, u32::max)
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.hotkeys.iter().chain(&self.extra_keys)
+    }
+    pub fn track_name(&self, slot: usize) -> String {
+        let s = &self.sound[slot];
+        if slot == 2 {
+            return "Микрофон".into();
+        }
+        if s == "video" {
+            return self.game_exe().unwrap_or("Игра").into();
+        }
+        if let Some(n) = s.strip_prefix("except:") {
+            return format!("ПК без {n}");
+        }
+        s.strip_prefix("exe:").unwrap_or("Звук ПК").into()
+    }
+    pub fn game_exe(&self) -> Option<&str> {
+        if !self.game_exe.is_empty() {
+            Some(self.game_exe.as_str())
+        } else {
+            self.source
+                .strip_prefix("win:")?
+                .split_once('|')
+                .map(|(exe, _)| exe)
+        }
+    }
+    pub fn mix_track(&self) -> bool {
+        !(self.separate && self.tracks_only)
+    }
     pub fn tracks(&self) -> usize {
         let n = self.sound.iter().filter(|s| *s != "off").count();
         if self.separate && n > 0 {
-            n + 1
+            n + usize::from(self.mix_track())
         } else {
             usize::from(n > 0)
         }
     }
     pub fn payload_mb(&self) -> f32 {
-        (self.kbps as f32 + self.tracks() as f32 * self.audio_kbps as f32) * self.seconds as f32
+        (self.kbps as f32 + self.tracks() as f32 * self.audio_kbps as f32)
+            * self.history_seconds() as f32
             / 8000.0
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -226,10 +280,26 @@ impl Settings {
         if self.gain.iter().any(|v| *v > 200) || ![96, 128, 160, 192].contains(&self.audio_kbps) {
             return Err("Громкость от 0 до 200%, AAC 96, 128, 160 или 192 кбит/с.".into());
         }
+        for (slot, source) in self.sound.iter().enumerate() {
+            let endpoint =
+                source == "default" || source.strip_prefix("id:").is_some_and(|s| !s.is_empty());
+            let named = |prefix: &str| {
+                source
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+            };
+            if !(source == "off"
+                || slot != 1 && endpoint
+                || slot != 2 && named("exe:")
+                || slot == 0 && (source == "video" || named("except:")))
+            {
+                return Err("Проверьте тип выбранного источника звука.".into());
+            }
+        }
         if self.sound[1] != "off"
             && (self.sound[0] == "default"
                 || self.sound[0].starts_with("id:")
-                || self.sound[0] == self.sound[1]
+                || self.sound[0].eq_ignore_ascii_case(&self.sound[1])
                 || (self.sound[0].starts_with("except:")
                     && self.sound[0].strip_prefix("except:") != self.sound[1].strip_prefix("exe:")))
         {
@@ -239,7 +309,10 @@ impl Settings {
             return Err("Выберите папку для видео.".into());
         }
         let mut keys = Vec::new();
-        for k in &self.hotkeys {
+        if !self.extra_seconds.iter().all(|v| (5..=600).contains(v)) {
+            return Err("Для быстрых клипов укажите от 5 до 600 секунд.".into());
+        }
+        for k in self.keys() {
             if k.is_empty() {
                 continue;
             }
@@ -363,6 +436,50 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap()
         );
         assert!((a.payload_mb() - 60.72).abs() < 0.001);
+    }
+    #[test]
+    fn migrate_021_keys_and_limits() {
+        let c:Settings=serde_json::from_str(r#"{"seconds":45,"hotkeys":["F1","F2","F3","F4"],"separate":true,"sound":["exe:game.exe","exe:Discord.exe","default"]}"#).unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.history_seconds(), 45);
+        assert_eq!(c.keys().nth(3).unwrap(), "F4");
+        assert!(!c.organize && !c.tracks_only && c.tracks() == 4);
+        let mut c = c;
+        c.sound[2] = "exe:example.exe".into();
+        assert!(c.validate().is_err());
+    }
+    #[test]
+    fn track_names_and_counts() {
+        let mut c = Settings {
+            source: "win:GTA5.exe|Игра".into(),
+            sound: ["video".into(), "exe:Discord.exe".into(), "default".into()],
+            separate: true,
+            ..Default::default()
+        };
+        assert_eq!(c.tracks(), 4);
+        assert_eq!(c.track_name(0), "GTA5.exe");
+        assert_eq!(c.track_name(1), "Discord.exe");
+        c.tracks_only = true;
+        assert_eq!(c.tracks(), 3);
+        assert!(c.validate().is_ok());
+        c.sound[0] = "exe:discord.exe".into();
+        assert!(c.validate().is_err());
+    }
+    #[test]
+    fn independent_hotkeys() {
+        let mut cfg = Settings::default();
+        assert_eq!(cfg.history_seconds(), 30);
+        cfg.extra_keys[0] = "Ctrl+Shift+F9".into();
+        assert!(cfg.validate().is_err());
+        cfg.extra_keys = ["F5".into(), "F6".into()];
+        assert_eq!(cfg.history_seconds(), 60);
+        assert!((cfg.payload_mb() - 121.44).abs() < 0.01);
+        assert!(cfg.validate().is_ok());
+        cfg.separate = true;
+        cfg.tracks_only = true;
+        assert_eq!(cfg.tracks(), 1);
+        cfg.extra_seconds[0] = 601;
+        assert!(cfg.validate().is_err());
     }
     #[test]
     fn no_double_audio() {

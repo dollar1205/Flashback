@@ -68,30 +68,13 @@ jobs:
       - name: Install Windows cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc-mingw-w64-x86-64-posix
+          sudo apt-get install --no-install-recommends -y gcc-mingw-w64-x86-64-posix nasm cmake ffmpeg
           rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-gnu
       - name: Test and build
         run: |
           cargo +1.88.0 test --locked
-          cargo +1.88.0 build --release --locked --target x86_64-pc-windows-gnu
-      - name: Package portable build and updater executable
-        run: |
-          mkdir dist
-          cp target/x86_64-pc-windows-gnu/release/flashback.exe dist/Flashback.exe
-          cp "releases/$GITHUB_REF_NAME.md" dist/notes.md
-          (cd dist && sha256sum Flashback.exe) > docs/SHA256.txt
-          python3 - <<'PY'
-          from zipfile import ZipFile, ZIP_DEFLATED
-          import os
-          archive = 'dist/Flashback-' + os.environ['GITHUB_REF_NAME'][1:] + '-Win64.zip'
-          with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=9) as package:
-              package.write('dist/Flashback.exe', 'Flashback/Flashback.exe')
-              for name in ('СТАРТ.txt', 'LICENSE', 'README.md', 'PERFORMANCE.md',
-                           'docs/Rust-Library.html', 'docs/Rust-MIT.txt', 'docs/THIRD_PARTY.txt',
-                           'docs/SHA256.txt'):
-                  package.write(name, 'Flashback/' + name)
-          PY
-          (cd dist && sha256sum Flashback.exe Flashback-*-Win64.zip > SHA256SUMS.txt)
+          cargo +1.88.0 test --locked --test roundtrip -- --ignored
+          bash tools/build-win64.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flashback-win64
@@ -99,13 +82,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
+  provenance:
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 10
     permissions:
       id-token: write
-      contents: write
+      contents: read
       attestations: write
       artifact-metadata: write
     steps:
@@ -117,6 +100,7 @@ jobs:
         with:
           subject-path: |
             Flashback.exe
+            FlashbackVerify.exe
             Flashback-*-Win64.zip
       - name: Verify the executable with the Flashback updater policy
         env:
@@ -129,13 +113,42 @@ jobs:
               --source-ref "$GITHUB_REF" --deny-self-hosted-runners; then exit 0; fi
           done
           exit 1
+  windows:
+    needs: provenance
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flashback-win64
+          path: dist
+      - name: Check public attestation with the native Windows verifier
+        working-directory: dist
+        run: python ../tools/check-release.py
+
+  release:
+    runs-on: ubuntu-24.04
+    needs: windows
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flashback-win64
+      - run: sha256sum --check SHA256SUMS.txt
       - name: Publish stable release and check update feed
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          gh release create "$tag" Flashback.exe Flashback-*-Win64.zip SHA256SUMS.txt \
+          gh release create "$tag" Flashback.exe FlashbackVerify.exe Flashback-*-Win64.zip SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "Flashback $tag" --notes-file notes.md
           python3 - <<'PY'
           import os, json, subprocess, hashlib, time
@@ -143,6 +156,8 @@ jobs:
           repo, tag = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"]
           exe = Path("Flashback.exe")
           digest = "sha256:" + hashlib.sha256(exe.read_bytes()).hexdigest()
+          verifier = Path("FlashbackVerify.exe")
+          pin = "sha256:" + hashlib.sha256(verifier.read_bytes()).hexdigest()
           for delay in [1, 4, 10, 20, 30]:
               time.sleep(delay)
               result = subprocess.run(["gh","api",f"repos/{repo}/releases/latest"], stdout=subprocess.PIPE)
@@ -152,7 +167,9 @@ jobs:
               if release["tag_name"] != tag or release["draft"] or release["prerelease"]:
                   continue
               asset = next((a for a in release["assets"] if a["name"] == exe.name), None)
-              if (asset and asset.get("digest") == digest
+              helper = next((a for a in release["assets"] if a["name"] == verifier.name), None)
+              if (asset and asset.get("digest") == digest and helper and helper.get("digest") == pin
+                  and helper["browser_download_url"] == f"https://github.com/{repo}/releases/download/{tag}/{verifier.name}"
                   and asset["browser_download_url"] == f"https://github.com/{repo}/releases/download/{tag}/{exe.name}"
                   and 65536 <= asset["size"] == exe.stat().st_size <= 32*1024*1024):
                   print(tag, digest, asset["browser_download_url"])

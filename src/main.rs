@@ -8,6 +8,7 @@ mod av1;
 mod clips;
 mod config;
 mod container;
+mod diagnostics;
 #[cfg(windows)]
 mod engine;
 #[cfg(windows)]

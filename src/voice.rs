@@ -370,7 +370,36 @@ fn pcm(v: i32) -> i16 {
 
 // Only slot 2 passes through Voice. The separate tracks and the mix receive
 // the exact same processed samples, with no second pass through the model.
+#[cfg(any(test, not(windows)))]
 pub fn mix<'a>(
+    inputs: impl Iterator<Item = (usize, &'a mut VecDeque<Frame>)>,
+    tracks: &mut [Vec<i16>],
+    levels: [u32; 3],
+    mute: bool,
+    mic: &mut Voice,
+) {
+    route(true, inputs, tracks, levels, mute, mic)
+}
+pub fn route<'a>(
+    mix_track: bool,
+    inputs: impl Iterator<Item = (usize, &'a mut VecDeque<Frame>)>,
+    tracks: &mut [Vec<i16>],
+    levels: [u32; 3],
+    mute: bool,
+    mic: &mut Voice,
+) {
+    if mix_track && inputs.size_hint() == (1, Some(1)) && tracks.len() == 2 {
+        // Same routing as the one-encoder shortcut in the recording mixer.
+        route_block::<false>(inputs, tracks, levels, mute, mic);
+        let (mix, isolated) = tracks.split_at_mut(1);
+        isolated[0].copy_from_slice(&mix[0]);
+    } else if mix_track {
+        route_block::<true>(inputs, tracks, levels, mute, mic)
+    } else {
+        route_block::<false>(inputs, tracks, levels, mute, mic)
+    }
+}
+fn route_block<'a, const MIX: bool>(
     inputs: impl Iterator<Item = (usize, &'a mut VecDeque<Frame>)>,
     tracks: &mut [Vec<i16>],
     levels: [u32; 3],
@@ -380,7 +409,7 @@ pub fn mix<'a>(
     let mut sum = [[0i32; 2]; 1024];
     for (i, (slot, q)) in inputs.enumerate() {
         let gain = levels[slot];
-        let mut track = tracks.get_mut(i + 1);
+        let mut track = tracks.get_mut(i + usize::from(MIX));
         let count = q.len().min(sum.len());
         if gain == 0 || (slot == 2 && mute) {
             q.drain(..count);
@@ -390,6 +419,28 @@ pub fn mix<'a>(
             continue;
         }
         if slot != 2 || mic.cfg.bypass() {
+            // With a unity gain and no mix, no summing, scaling or clipping is needed.
+            if !MIX {
+                let dest = track.unwrap();
+                let (a, b) = q.as_slices();
+                let n = a.len().min(count);
+                let (one, two) = dest.split_at_mut(2 * n);
+                for (src, dst) in [
+                    (a[..n].as_flattened(), one),
+                    (b[..count - n].as_flattened(), &mut two[..2 * (count - n)]),
+                ] {
+                    if gain == 100 {
+                        dst.copy_from_slice(src);
+                    } else {
+                        for (s, d) in src.iter().zip(dst) {
+                            *d = pcm(*s as i32 * gain as i32 / 100);
+                        }
+                    }
+                }
+                dest[2 * count..].fill(0);
+                q.drain(..count);
+                continue;
+            }
             // Work with contiguous spans. Consume the deque only once per block.
             let (front, back) = q.as_slices();
             let mut t = 0;
@@ -397,8 +448,10 @@ pub fn mix<'a>(
                 let n = span.len().min(count - t);
                 for (x, acc) in span[..n].iter().zip(&mut sum[t..t + n]) {
                     let v = x.map(|v| v as i32 * gain as i32 / 100);
-                    acc[0] += v[0];
-                    acc[1] += v[1];
+                    if MIX {
+                        acc[0] += v[0];
+                        acc[1] += v[1];
+                    }
                     if let Some(dest) = track.as_mut() {
                         dest[t * 2] = pcm(v[0]);
                         dest[t * 2 + 1] = pcm(v[1]);
@@ -413,14 +466,19 @@ pub fn mix<'a>(
         } else {
             for (t, acc) in sum.iter_mut().enumerate() {
                 let v = mic.next(q, gain);
-                acc[0] += v[0];
-                acc[1] += v[1];
+                if MIX {
+                    acc[0] += v[0];
+                    acc[1] += v[1];
+                }
                 if let Some(dest) = track.as_mut() {
                     dest[t * 2] = pcm(v[0]);
                     dest[t * 2 + 1] = pcm(v[1]);
                 }
             }
         }
+    }
+    if !MIX {
+        return;
     }
     for (out, frame) in tracks[0].chunks_exact_mut(2).zip(sum) {
         out.copy_from_slice(&frame.map(pcm));

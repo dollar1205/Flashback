@@ -51,9 +51,10 @@ impl Av1 {
         self.config.extend_from_slice(obu);
         Ok(())
     }
-    pub fn decode(&mut self, src: &[u8]) -> io::Result<(bool, Vec<u8>)> {
+    pub fn decode(&mut self, src: &[u8]) -> io::Result<(bool, std::sync::Arc<[u8]>)> {
         let (mut k, mut i, mut frame) = (false, 0, false);
-        let mut out = Vec::with_capacity(src.len());
+        let (mut start, mut end) = (0, 0);
+        let mut out = Vec::new();
         while i < src.len() {
             let a = i;
             let head = src[i];
@@ -84,12 +85,22 @@ impl Av1 {
                 }
                 _ => {}
             }
-            out.extend_from_slice(&src[a..i]);
+            if end == 0 {
+                start = a;
+            } else if a != end {
+                out.extend_from_slice(&src[start..end]);
+                start = a;
+            }
+            end = i;
         }
         if !frame {
             return Err(bad());
         }
-        Ok((k, out))
+        if out.is_empty() {
+            return Ok((k, src[start..end].into()));
+        }
+        out.extend_from_slice(&src[start..end]);
+        Ok((k, out.into()))
     }
     pub fn config(&self) -> io::Result<Vec<u8>> {
         if self.config.len() < 5 {

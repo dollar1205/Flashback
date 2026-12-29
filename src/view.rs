@@ -54,6 +54,7 @@ pub enum Field {
     Rename,
     Aac,
     Key(usize),
+    QuickLength(usize),
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -62,6 +63,7 @@ pub enum Action {
     Record,
     Arm,
     Clip,
+    Quick(usize),
     Mute,
     RecordProbe,
     StopProbe,
@@ -187,6 +189,8 @@ impl Dialog {
 }
 pub struct Panel {
     pub page: usize,
+    pub diagnostics: crate::diagnostics::Display,
+    pub surface: Option<Pixmap>,
     pub gallery: Option<Box<crate::clips::Catalog>>,
     pub probe: ProbeState,
     pub peak: u32,
@@ -209,6 +213,8 @@ impl Panel {
     pub fn new(cfg: &Settings, fonts: [FontArc; 2]) -> Self {
         Self {
             page: 0,
+            diagnostics: Default::default(),
+            surface: None,
             gallery: None,
             probe: ProbeState::Idle,
             peak: 0,
@@ -342,6 +348,8 @@ impl Panel {
                 }
             }
             Aac => c.audio_kbps = num()?,
+            QuickLength(i) => c.extra_seconds[i] = num()?,
+            Key(i) if i >= 4 => c.extra_keys[i - 4] = text.into(),
             Key(i) => c.hotkeys[i] = text.into(),
         }
         Ok(())
@@ -459,7 +467,11 @@ impl Panel {
             Noise => ("Шумоподавление", c.mic.noise.to_string()),
             Tone => ("Тембр голоса", c.mic.tone.to_string()),
             Aac => ("Битрейт AAC на дорожку", c.audio_kbps.to_string()),
-            Key(i) => (ACTIONS[i], c.hotkeys[i].clone()),
+            QuickLength(i) => (
+                "Длительность быстрого клипа, 5–600 с",
+                c.extra_seconds[i].to_string(),
+            ),
+            Key(i) => (ACTIONS[i], c.keys().nth(i).unwrap().clone()),
         };
         self.modal = Some(Dialog::new(field, title, value, options));
         self.hover = None
@@ -796,7 +808,7 @@ impl Canvas<'_> {
             145,
             35,
             "Галерея",
-            if self.ui.page >= 9 { 3 } else { 0 },
+            if matches!(self.ui.page, 9 | 10) { 3 } else { 0 },
         );
         self.circle(498, 35, 4, color);
         self.txt(510, 35, 150, 13, true, color, status);
@@ -820,7 +832,7 @@ impl Canvas<'_> {
         .enumerate()
         {
             let hot = self.hit(Action::Page(i), x, 62, w, 44);
-            let on = i == 5 && matches!(self.ui.page, 7 | 8)
+            let on = i == 5 && matches!(self.ui.page, 7 | 8 | 11)
                 || i == self.ui.page
                 || i == 3 && self.ui.page == 6;
             if hot && !on {
@@ -1100,6 +1112,7 @@ impl Canvas<'_> {
         match k {
             "off" => "Выкл.".into(),
             "default" => "Устройство по умолчанию".into(),
+            "video" => "Только выбранное окно или игра".into(),
             _ if k.starts_with("exe:") => format!("Только {}", &k[4..]),
             _ if k.starts_with("except:") => format!("Всё, кроме {}", &k[7..]),
             _ => {
@@ -1144,15 +1157,62 @@ impl Canvas<'_> {
             "Качество звука",
             &format!("{} кбит/с", c.audio_kbps),
         );
-        self.toggle(
-            1,
-            261,
-            394,
-            457,
-            "Сохранять микс и отдельные дорожки",
-            c.separate,
+        self.toggle(1, 261, 367, 457, "Раздельные дорожки", c.separate);
+        if c.separate {
+            self.toggle(
+                18,
+                261,
+                409,
+                457,
+                "Убрать общую дорожку микса",
+                c.tracks_only,
+            );
+        } else {
+            self.txt(
+                261,
+                425,
+                455,
+                13,
+                false,
+                MUTED,
+                "Все включённые источники звучат в одном миксе.",
+            );
+        }
+        let note = if c.tracks() == 0 {
+            "Звук отключён".to_owned()
+        } else if c.separate {
+            format!(
+                "AAC × {}    /    {}",
+                c.tracks(),
+                (0..3)
+                    .filter(|&i| c.sound[i] != "off")
+                    .map(|i| c.track_name(i))
+                    .fold(
+                        if c.mix_track() {
+                            "Микс".to_string()
+                        } else {
+                            String::new()
+                        },
+                        |a, t| if a.is_empty() {
+                            t
+                        } else {
+                            format!("{a}   +   {t}")
+                        }
+                    )
+            )
+        } else {
+            "Для записи игры без системного звука выберите её окно или процесс в первой строке."
+                .to_owned()
+        };
+        self.txt(
+            26,
+            465,
+            692,
+            13,
+            false,
+            if c.separate { GREEN } else { MUTED },
+            &note,
         );
-        self.txt(26,463,690,13,false,MUTED,"Уровни меняются только в записи. Вторая программа нужна для двух отдельных источников.");
     }
     fn dynamics(&mut self, c: &Settings) {
         let v = c.mic;
@@ -1397,29 +1457,46 @@ impl Canvas<'_> {
         }
     }
     fn keys(&mut self, c: &Settings) {
-        for (i, name) in ACTIONS.iter().enumerate() {
-            let y = 130 + i as i32 * 72;
-            self.panel(26, y, 692, 62);
-            self.txt(47, y + 31, 408, 15, true, TXT, name);
+        use Action::Edit;
+        use Field::*;
+        for (i, key) in c.keys().enumerate() {
+            let y = 120 + 54 * i as i32;
+            self.panel(26, y, 692, 48);
+            self.txt(44, y + 24, 285, 14, true, TXT, ACTIONS[i]);
+            if i >= 4 || i == 0 {
+                let (f, len) = if i == 0 {
+                    (Seconds, c.seconds)
+                } else {
+                    (QuickLength(i - 4), c.extra_seconds[i - 4])
+                };
+                self.button(Edit(f), 316, y + 6, 112, 36, &format!("{len} с"), 0);
+            }
             self.button(
-                Action::Edit(Field::Key(i)),
-                467,
-                y + 12,
-                231,
-                38,
-                &keyname(&c.hotkeys[i]),
-                0,
-            )
+                Edit(Key(i)),
+                444,
+                y + 6,
+                259,
+                36,
+                &keyname(key),
+                if key.is_empty() { 0 } else { 3 },
+            );
         }
+        let mb = c.payload_mb();
+        let low = mb * 1.05 > c.limit_mb as f32;
         self.txt(
             26,
-            452,
-            680,
+            456,
+            692,
             13,
-            false,
-            MUTED,
-            "Нажмите на сочетание и введите новое. Оно будет работать и при закрытом окне.",
+            true,
+            if low { 0xffb48c } else { GREEN },
+            &format!(
+                "Один буфер   ·   до {} с   ·   около {mb:.1} МБ   ·   лимит {} МБ",
+                c.history_seconds(),
+                c.limit_mb
+            ),
         );
+        self.txt(26,478,692,12,false,MUTED,if low{"Лимит обрежет историю. Увеличьте его в разделе «Видео»."}else{"Нажмите на время, чтобы задать длину. Очистите сочетание, чтобы отключить быстрый клип."});
     }
     fn games(&mut self, c: &Settings) {
         let g = c.games.get(self.ui.game);
@@ -1928,7 +2005,7 @@ impl Canvas<'_> {
                 14,
                 false,
                 MUTED,
-                "Перед установкой проверяются SHA-256 и источник сборки GitHub Actions.",
+                "Проверяем SHA-256 и подпись сборки GitHub Actions через Sigstore.",
             );
             self.txt(
                 47,
@@ -1940,7 +2017,15 @@ impl Canvas<'_> {
                 "При неудачном запуске Flashback вернёт прежнюю версию.",
             );
         }
-        self.txt(26,449,692,13,false,MUTED,"Для установки нужен GitHub CLI с выполненным входом. Запись и буфер должны быть выключены.");
+        self.txt(
+            26,
+            449,
+            692,
+            13,
+            false,
+            MUTED,
+            "Вход в GitHub не нужен. Перед установкой остановите запись и буфер.",
+        );
         self.txt(
             26,
             474,
@@ -1959,24 +2044,124 @@ impl Canvas<'_> {
             &c.folder.display().to_string(),
         );
         self.button(Action::Browse, 570, 150, 148, 39, "Изменить", 0);
-        self.panel(26, 211, 692, 190);
-        for (i, (id, title, val)) in [
+        self.panel(26, 202, 692, 209);
+        for (i, (id, label, on)) in [
             (2, "Запускать в трее при входе в Windows", c.startup),
-            (3, "Включать буфер при запуске Flashback", c.arm_on_launch),
-            (4, "Показывать уведомления в трее", c.notify),
+            (3, "Включать буфер при запуске", c.arm_on_launch),
+            (4, "Показывать уведомления", c.notify),
+            (16, "Папки по дате и игре", c.organize),
+            (
+                17,
+                "NVENC · повтор с P4 при отказе пресета",
+                c.compatible_nvenc,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 226 + i as i32 * 62;
-            self.toggle(id, 47, y, 650, title, val);
-            if i < 2 {
-                self.rect(47, y + 47, 650, 1, 0, EDGE)
+            let y = 206 + i as i32 * 41;
+            self.toggle(id, 45, y, 653, label, on);
+            if i < 4 {
+                self.rect(45, y + 37, 653, 1, 0, EDGE);
             }
         }
-        self.button(Action::Page(7), 26, 425, 216, 43, "Игры и простой", 3);
-        self.button(Action::Page(8), 256, 425, 222, 43, "Обновления", 0);
-        self.button(Action::Page(0), 492, 425, 226, 43, "На главную", 0);
+        self.button(Action::Page(7), 26, 427, 218, 42, "Игры и простой", 0);
+        self.button(Action::Page(8), 256, 427, 220, 42, "Обновления", 0);
+        self.button(Action::Page(11), 488, 427, 230, 42, "Диагностика", 3);
+    }
+    fn diagnostic_page(&mut self, m: Mode, bytes: usize) {
+        let display = &self.ui.diagnostics;
+        let r = &display.report;
+        let running = m.buffer || m.record;
+        let available = r.target_fps > 0;
+        let value = |v: Option<f64>, unit: &str| {
+            v.map_or_else(|| "—".to_string(), |x| format!("{x:.1} {unit}"))
+        };
+        let count = |v: u64| {
+            if available {
+                v.to_string()
+            } else {
+                "—".to_string()
+            }
+        };
+        let encode = r.encode_us.map(|(mean, _)| mean as f64 / 1000.);
+        let overload = encode.is_some_and(|v| v * r.target_fps as f64 >= 1000.);
+        let cells = [
+            ("CPU процесса", value(display.cpu, "%"), false),
+            ("ОЗУ процесса", value(display.ram, "МБ"), false),
+            (
+                "Память GPU · DXGI",
+                value(r.vram.map(|v| v as f64 / 1e6), "МБ"),
+                false,
+            ),
+            ("FPS записи · среднее", value(r.fps(), ""), false),
+            ("Пропуски по таймеру", count(r.missed), r.missed > 0),
+            ("Повторы изображения", count(r.repeated), false),
+            ("Кодирование кадра", value(encode, "мс"), overload),
+            (
+                "В буфере",
+                if m.buffer {
+                    format!(
+                        "{:.1} МБ · {:.1} с",
+                        bytes as f64 / 1e6,
+                        r.history_ms as f64 / 1000.
+                    )
+                } else {
+                    "—".into()
+                },
+                false,
+            ),
+            (
+                "Сохранение клипа",
+                r.save_ms
+                    .map_or_else(|| "—".into(), |ms| format!("{ms} мс")),
+                false,
+            ),
+        ];
+        let title = if !available {
+            "Диагностика Flashback".to_string()
+        } else {
+            r.device.clone()
+        };
+        let subtitle = if available {
+            format!("{}   ·   AAC × {}", r.configuration, r.tracks)
+        } else {
+            "Включите запись или буфер, чтобы увидеть данные кодировщика.".to_string()
+        };
+        self.txt(26, 137, 495, 17, true, TXT, &title);
+        self.button(Action::Page(5), 548, 119, 170, 35, "К настройкам", 0);
+        self.txt(26, 169, 690, 13, false, MUTED, &subtitle);
+        for (i, (name, v, alert)) in cells.into_iter().enumerate() {
+            let x = 26 + (i as i32 % 3) * 234;
+            let y = 190 + (i as i32 / 3) * 82;
+            self.panel(x, y, 224, 73);
+            self.txt(x + 13, y + 20, 198, 13, false, MUTED, name);
+            self.txt(
+                x + 13,
+                y + 48,
+                198,
+                17,
+                true,
+                if alert { RED } else { TXT },
+                &v,
+            );
+        }
+        self.txt(
+            26,
+            451,
+            692,
+            13,
+            true,
+            GREEN,
+            if running {
+                "Текущий сеанс  ·  обновление раз в секунду"
+            } else if available {
+                "Захват остановлен  ·  итог последнего сеанса"
+            } else {
+                "Ожидание захвата"
+            },
+        );
+        self.txt(26,474,692,12,false,MUTED,if overload{"Время кодирования превысило интервал кадра. Снизьте FPS или выберите более быстрый пресет."}else{"Повторы при неподвижном экране нормальны. FPS записи измеряется отдельно от FPS игры."});
     }
     fn field_dummy(&mut self, x: i32, y: i32, k: &str, v: &str) {
         self.txt(x, y + 8, 496, 13, false, MUTED, k);
@@ -2100,8 +2285,12 @@ impl Canvas<'_> {
     }
 }
 pub fn render(panel: &mut Panel, saved: &Settings, mode: Mode, bytes: usize, s: f32) -> Pixmap {
-    let mut pix =
-        Pixmap::new((W as f32 * s).round() as u32, (H as f32 * s).round() as u32).unwrap();
+    let (width, height) = ((W as f32 * s).round() as u32, (H as f32 * s).round() as u32);
+    let mut pix = panel
+        .surface
+        .take()
+        .filter(|p| p.width() == width && p.height() == height)
+        .unwrap_or_else(|| Pixmap::new(width, height).unwrap());
     pix.fill(col(BG));
     panel.hit.clear();
     let d = panel.draft.clone();
@@ -2124,6 +2313,7 @@ pub fn render(panel: &mut Panel, saved: &Settings, mode: Mode, bytes: usize, s: 
         6 => c.dynamics(&d),
         7 => c.games(&d),
         8 => c.updates(&d),
+        11 => c.diagnostic_page(mode, bytes),
         9 | 10 => {
             if let Some(g) = c.ui.gallery.take() {
                 if c.ui.page == 10 && g.selected < g.items.len() {
@@ -2207,7 +2397,7 @@ mod tests {
             ..Settings::default()
         };
         let mut p = Panel::new(&c, [load("400Regular"), load("700Bold")]);
-        for i in 0..=20 {
+        for i in 0..=23 {
             p.modal = None;
             p.page = if i >= 8 { 3 } else { i % 6 };
             if i >= 8 {
@@ -2285,7 +2475,30 @@ mod tests {
                 p.peak = 12800;
                 p.probe = ProbeState::Monitoring;
             }
+            if i == 21 {
+                p.page = 11;
+            }
+            if i == 22 {
+                p.page = 2;
+                p.draft.sound = ["video".into(), "exe:Discord.exe".into(), "default".into()];
+                p.draft.separate = true;
+                p.draft.tracks_only = true;
+            }
+            if i == 23 {
+                p.page = 4;
+                p.draft.extra_keys = ["F5".into(), "Ctrl+F6".into()];
+            }
             let im = render(&mut p, &c, mode, 49_500_000, 1.0);
+            if i == 21 {
+                assert_eq!(p.at(588, 130), Some(Action::Page(5)));
+            }
+            if i == 22 {
+                assert_eq!(p.at(682, 422), Some(Action::Toggle(18)));
+            }
+            if i == 23 {
+                assert_eq!(p.at(508, 410), Some(Action::Edit(Field::Key(5))));
+                assert_eq!(p.at(345, 350), Some(Action::Edit(Field::QuickLength(0))));
+            }
             assert!(p.hit.len() >= 4);
             if i == 3 {
                 assert_eq!(p.at(100, 430), Some(Action::Edit(Field::Sound(2))));

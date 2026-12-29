@@ -53,43 +53,140 @@ fn date(t: u64) -> String {
     }
     t.to_string()
 }
+// Limit recursion to the two components this recorder creates. Never follow
+// a directory link/junction from the recording folder.
+pub fn bucket(exe: Option<&str>) -> String {
+    let Some(exe) = exe else {
+        return "Экран".into();
+    };
+    let stem = exe
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+        .map_or(exe, |(s, _)| s);
+    let mut name: String = stem
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    name.truncate(name.trim_end_matches([' ', '.']).len());
+    if name.is_empty() {
+        return "Окно".into();
+    }
+    let first = name.split('.').next().unwrap().trim().to_uppercase();
+    if matches!(
+        first.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (first.starts_with("COM") || first.starts_with("LPT")) && first.chars().count() == 4
+    {
+        name.insert(0, '_');
+    }
+    name
+}
+fn date_dir(s: &str) -> bool {
+    s.len() == 10
+        && s.bytes().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+fn link(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    m.is_symlink()
+}
+pub fn ensure_folder(dir: &Path) -> std::io::Result<()> {
+    let day = dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Проверьте путь папки."))?;
+    for child in [day, dir] {
+        fs::create_dir_all(child)?;
+        if link(&fs::symlink_metadata(child)?) {
+            return Err(std::io::Error::other(
+                "Вместо папки записи обнаружена ссылка.",
+            ));
+        }
+    }
+    Ok(())
+}
 pub fn scan(path: &Path, stop: impl Fn() -> bool) -> Result<Vec<Item>, String> {
     if !path.exists() {
         return Ok(vec![]);
     }
     let mut list = vec![];
-    for entry in fs::read_dir(path).map_err(|e| e.to_string())?.flatten() {
-        if stop() {
-            break;
+    let mut dirs = vec![(path.to_owned(), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(v) => v,
+            Err(e) if depth == 0 => return Err(e.to_string()),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if stop() {
+                return Ok(list);
+            }
+            let file = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if depth < 2
+                && (depth == 1 || date_dir(&name))
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                if entry.metadata().is_ok_and(|m| !link(&m)) {
+                    dirs.push((file, depth + 1));
+                }
+                continue;
+            }
+            if depth == 1 {
+                continue;
+            }
+            let n = name.to_lowercase();
+            let partial = n.ends_with(".mkv.partial");
+            if !(partial || n.ends_with(".mp4") || n.ends_with(".mkv")) {
+                continue;
+            }
+            let Ok(m) = entry.metadata() else { continue };
+            if !m.is_file() || link(&m) {
+                continue;
+            }
+            let created = m
+                .created()
+                .or_else(|_| m.modified())
+                .ok()
+                .and_then(|d| d.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            let duration = crate::remux::duration(&file).unwrap_or(0);
+            let name = if depth == 2 {
+                format!(
+                    "{} · {name}",
+                    dir.file_name().unwrap_or_default().to_string_lossy()
+                )
+            } else {
+                name
+            };
+            list.push(Item {
+                path: file,
+                name,
+                created,
+                date: date(created),
+                size: m.len(),
+                duration,
+                partial,
+                thumb: None,
+            });
         }
-        let file = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let n = name.to_lowercase();
-        let partial = n.ends_with(".mkv.partial");
-        if !(partial || n.ends_with(".mp4") || n.ends_with(".mkv")) {
-            continue;
-        }
-        let Ok(m) = entry.metadata() else { continue };
-        if !m.is_file() || m.is_symlink() {
-            continue;
-        }
-        let created = m
-            .created()
-            .or_else(|_| m.modified())
-            .ok()
-            .and_then(|d| d.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        let duration = crate::remux::duration(&file).unwrap_or(0);
-        list.push(Item {
-            path: file,
-            name,
-            created,
-            date: date(created),
-            size: m.len(),
-            duration,
-            partial,
-            thumb: None,
-        });
     }
     Ok(list)
 }
@@ -185,6 +282,27 @@ pub fn output(path: &Path, trim: bool) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn safe_names_and_bounded_gallery() {
+        assert_eq!(bucket(Some("CON.exe")), "_CON");
+        assert_eq!(bucket(Some("GTA5.EXE")), "GTA5");
+        assert_eq!(bucket(Some("..")), "Окно");
+        assert!(!bucket(Some("..\\evil.exe")).contains('\\'));
+        let home = std::env::temp_dir().join(format!("fb-sort-{}", std::process::id()));
+        let folder = home.join("2026-12-29").join("GTA5");
+        ensure_folder(&folder).unwrap();
+        fs::write(folder.join("Clip.mp4"), b"A").unwrap();
+        fs::write(home.join("Rec.mkv"), b"A").unwrap();
+        fs::create_dir_all(home.join("Unrelated")).unwrap();
+        fs::write(home.join("Unrelated").join("Private.mp4"), b"A").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join("Unrelated"), home.join("2026-12-29").join("Link"))
+            .unwrap();
+        let list = scan(&home, || false).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|i| i.name.starts_with("GTA5")));
+        fs::remove_dir_all(home).unwrap()
+    }
     #[test]
     fn files_and_paging() {
         let d = std::env::temp_dir().join(format!("flash-pages-{}", std::process::id()));

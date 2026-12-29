@@ -169,17 +169,18 @@ impl MicEvent {
 }
 impl Source {
     fn open(slot: usize, key: &str, wake: Option<&MicEvent>) -> Res<Self> {
+        Self::connect(slot, key, wake, None)
+    }
+    fn connect(
+        slot: usize,
+        key: &str,
+        wake: Option<&MicEvent>,
+        process_id: Option<u32>,
+    ) -> Res<Self> {
         unsafe {
             let mic = slot == 2;
-            let app = key
-                .strip_prefix("exe:")
-                .or_else(|| key.strip_prefix("except:"));
-            let c = if let Some(app) = app {
-                process(
-                    app_pid(app)
-                        .ok_or_else(|| format!("Откройте {app} перед запуском захвата."))?,
-                    key.starts_with("except:"),
-                )?
+            let c = if let Some(pid) = process_id {
+                process(pid, key.starts_with("except:"))?
             } else {
                 endpoint(key, mic).map_err(fail)?
             };
@@ -252,13 +253,22 @@ impl Source {
                     }
                     PEAK.fetch_max(peak, std::sync::atomic::Ordering::Relaxed);
                 }
-                for i in skip..count as usize {
-                    let frame = if silent {
-                        [0, 0]
+                let n = (count as usize).saturating_sub(skip);
+                if n != 0 {
+                    if silent {
+                        self.queue.resize(self.queue.len() + n, [0; 2]);
+                    } else if data.cast::<[i16; 2]>().is_aligned() {
+                        self.queue.extend(
+                            std::slice::from_raw_parts(data.cast::<[i16; 2]>().add(skip), n)
+                                .iter()
+                                .copied(),
+                        );
                     } else {
-                        data.cast::<[i16; 2]>().add(i).read_unaligned()
-                    };
-                    self.queue.push_back(frame);
+                        for i in skip..count as usize {
+                            self.queue
+                                .push_back(data.cast::<[i16; 2]>().add(i).read_unaligned());
+                        }
+                    }
                 }
                 self.reader.ReleaseBuffer(count)?;
             }
@@ -269,7 +279,7 @@ impl Source {
 
 struct Aac {
     m: IMFTransform,
-    capacity: u32,
+    output: Option<(IMFSample, IMFMediaBuffer)>,
     total: u64,
 }
 impl Aac {
@@ -305,10 +315,13 @@ impl Aac {
             m.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 m,
-                capacity: if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-                    info.cbSize.max(8192)
+                output: if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                    let sample = MFCreateSample()?;
+                    let buffer = MFCreateMemoryBuffer(info.cbSize.max(8192))?;
+                    sample.AddBuffer(&buffer)?;
+                    Some((sample, buffer))
                 } else {
-                    0
+                    None
                 },
                 total: 0,
             })
@@ -335,10 +348,12 @@ impl Aac {
         unsafe {
             loop {
                 let mut buf = MFT_OUTPUT_DATA_BUFFER::default();
-                if self.capacity != 0 {
-                    let s = MFCreateSample()?;
-                    s.AddBuffer(&MFCreateMemoryBuffer(self.capacity)?)?;
-                    buf.pSample = ManuallyDrop::new(Some(s));
+                // A synchronous MFT does not retain caller-owned output samples.
+                // Its bytes have already been copied to the compressed queue.
+                if let Some((sample, mem)) = &self.output {
+                    mem.SetCurrentLength(0)?;
+                    sample.DeleteAllItems()?;
+                    buf.pSample = ManuallyDrop::new(Some(sample.clone()));
                 }
                 let result = self
                     .m
@@ -372,6 +387,9 @@ impl Aac {
 }
 pub struct Mixer {
     inputs: Vec<Source>,
+    packets: Vec<Sample>,
+    mix_track: bool,
+    mirror_audio: bool,
     aac: Vec<Aac>,
     pcm: Vec<Vec<i16>>,
     pub labels: Vec<String>,
@@ -383,10 +401,11 @@ pub struct Mixer {
     origin: i64,
 }
 impl Mixer {
-    pub fn open(cfg: &Settings) -> Res<Self> {
+    pub fn open(cfg: &Settings, video_pid: Option<u32>) -> Res<Self> {
         let mut inputs = vec![];
         let mut labels = vec![];
-        if cfg.tracks() > 0 {
+        let mut first_process = None;
+        if cfg.tracks() > 0 && cfg.mix_track() {
             labels.push("Микс".into());
         }
         for (i, s) in cfg.sound.iter().enumerate() {
@@ -398,19 +417,45 @@ impl Mixer {
                 1 => "Программа 2",
                 _ => "Звук ПК",
             };
-            inputs.push(Source::open(i, s, None).map_err(|e| format!("{label} · {e}"))?);
+            let pid = if s == "video" {
+                Some(video_pid.ok_or(
+                    "Для звука игры выберите окно или запустите захват через игровой профиль.",
+                )?)
+            } else if let Some(exe) = s.strip_prefix("exe:").or_else(|| s.strip_prefix("except:")) {
+                Some(app_pid(exe).ok_or_else(|| format!("Откройте {exe} для захвата звука."))?)
+            } else {
+                None
+            };
+            if i == 1
+                && pid.is_some()
+                && first_process == pid
+                && !cfg.sound[0].starts_with("except:")
+            {
+                return Err("Источники звука относятся к одному процессу.".into());
+            }
+            if i == 0 {
+                first_process = pid;
+            }
+            inputs.push(Source::connect(i, s, None, pid).map_err(|e| format!("{label} · {e}"))?);
             if cfg.separate {
-                labels.push(s.strip_prefix("exe:").unwrap_or(label).to_string());
+                labels.push(cfg.track_name(i));
             }
         }
-        let mut aac = vec![];
-        for _ in &labels {
+        // A single-source mix and its isolated track are bit-identical.
+        // Encode once, keep distinct container track IDs and share AAC storage.
+        let mirror_audio = inputs.len() == 1 && labels.len() == 2;
+        let encoders = labels.len() - usize::from(mirror_audio);
+        let mut aac = Vec::with_capacity(encoders);
+        for _ in 0..encoders {
             aac.push(Aac::new(cfg.audio_kbps).map_err(fail)?);
         }
         Ok(Self {
+            mix_track: cfg.mix_track() && inputs.len() > 1,
+            mirror_audio,
             inputs,
+            packets: Vec::with_capacity(labels.len() * 2),
             aac,
-            pcm: vec![vec![0; 2048]; labels.len()],
+            pcm: vec![vec![0; 2048]; encoders],
             labels,
             gain: cfg.gain,
             mic: Voice::new(VoiceSettings {
@@ -435,6 +480,9 @@ impl Mixer {
         self.mic_silent_until = now;
         self.mic.reset();
     }
+    pub fn caught_up(&self, until: u64) -> bool {
+        self.aac.iter().all(|a| a.total >= until)
+    }
     pub fn toggle_mute(&mut self, now: u64) -> bool {
         self.clear_mic(now);
         self.mute = !self.mute;
@@ -449,10 +497,11 @@ impl Mixer {
             self.mic.configure(settings);
         }
     }
-    pub fn pump(&mut self, now: u64, finish: bool) -> Res<Vec<Sample>> {
-        let mut out = vec![];
+    pub fn pump(&mut self, now: u64, finish: bool) -> Res<std::vec::Drain<'_, Sample>> {
+        let out = &mut self.packets;
+        out.clear();
         if self.inputs.is_empty() {
-            return Ok(out);
+            return Ok(out.drain(..));
         }
         if now.saturating_sub(self.cursor) > HZ * 4 {
             return Err("Прерван захват звука. Перезапустите буфер.".into());
@@ -476,7 +525,8 @@ impl Mixer {
             now.saturating_sub(3840)
         };
         while self.cursor + 1024 <= through {
-            voice::mix(
+            voice::route(
+                self.mix_track,
                 self.inputs.iter_mut().map(|s| (s.slot, &mut s.queue)),
                 &mut self.pcm,
                 self.gain,
@@ -485,7 +535,7 @@ impl Mixer {
             );
             for (i, enc) in self.aac.iter_mut().enumerate() {
                 enc.input(&self.pcm[i], self.cursor).map_err(fail)?;
-                enc.read(i + 1, &mut out).map_err(fail)?;
+                enc.read(i + 1, out).map_err(fail)?;
             }
             self.cursor += 1024;
         }
@@ -499,11 +549,14 @@ impl Mixer {
                         .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                         .map_err(fail)?;
                 }
-                enc.read(i + 1, &mut out).map_err(fail)?;
+                enc.read(i + 1, out).map_err(fail)?;
             }
             out.retain(|s| s.pts < now);
         }
-        Ok(out)
+        if self.mirror_audio {
+            crate::ring::mirror_aac(out);
+        }
+        Ok(out.drain(..))
     }
 }
 

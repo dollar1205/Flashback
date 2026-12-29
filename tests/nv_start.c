@@ -8,6 +8,7 @@ typedef struct {
     NVENCSTATUS count_rc, list_rc, preset_rc;
     unsigned count_calls, list_calls, preset_calls;
     GUID expected;
+    int alternate;
 } Driver;
 static NVENCSTATUS NVENCAPI count_ids(void *p, uint32_t *count) {
     Driver *d=p;
@@ -31,7 +32,7 @@ static NVENCSTATUS NVENCAPI preset(void *p, GUID codec, GUID profile, NV_ENC_TUN
     Driver *d=p;
     assert(!memcmp(&codec,&d->expected,sizeof codec));
     assert(!memcmp(&profile,&NV_ENC_PRESET_P7_GUID,sizeof profile));
-    assert(tuning==NV_ENC_TUNING_INFO_LOW_LATENCY);
+    assert(tuning==(d->alternate ? NV_ENC_TUNING_INFO_HIGH_QUALITY : NV_ENC_TUNING_INFO_LOW_LATENCY));
     assert(c->version==NV_ENC_PRESET_CONFIG_VER && c->presetCfg.version==NV_ENC_CONFIG_VER);
     ++d->preset_calls;
     return d->preset_rc;
@@ -49,7 +50,7 @@ static FbNvStatus attempt(Driver d, GUID requested, unsigned expect_list) {
     NV_ENC_PRESET_CONFIG conf={0};
     FbNvStatus result={0};
     d.expected=requested;
-    NVENCSTATUS rc=fb_nv_preset(&fn,&d,requested,NV_ENC_PRESET_P7_GUID,&conf,&result);
+    NVENCSTATUS rc=fb_nv_preset(&fn,&d,requested,NV_ENC_PRESET_P7_GUID,d.alternate ? NV_ENC_TUNING_INFO_HIGH_QUALITY : NV_ENC_TUNING_INFO_LOW_LATENCY,&conf,&result);
     assert(rc==d.preset_rc && d.preset_calls==1);
     assert(d.count_calls==1 && d.list_calls==expect_list);
     if(rc) {
@@ -63,6 +64,7 @@ int main(void) {
     Driver d={0};
     /* No ids, partial ids, wrong count, query failures must not block H.264. */
     attempt(d,NV_ENC_CODEC_H264_GUID,0);
+    d.alternate=1; attempt(d,NV_ENC_CODEC_H264_GUID,0); d.alternate=0;
     d.count=2;
     attempt(d,NV_ENC_CODEC_H264_GUID,1);
     d.written=1;

@@ -43,21 +43,19 @@ fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 pub fn nals(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = buf;
+    // Look only at 01 bytes. memchr can use the platform vector instructions.
+    let mut starts =
+        memchr::memchr_iter(1, buf).filter(move |&i| i >= 2 && buf[i - 2] == 0 && buf[i - 1] == 0);
+    let mut first = starts.next();
     std::iter::from_fn(move || loop {
-        let ix = rest.windows(3).position(|p| p == [0, 0, 1])? + 3;
-        rest = &rest[ix..];
-        let mut end = rest
-            .windows(3)
-            .position(|p| p == [0, 0, 1])
-            .unwrap_or(rest.len());
-        let n = &rest[..end];
-        rest = &rest[end..];
-        while end > 0 && n[end - 1] == 0 {
+        let from = first? + 1;
+        first = starts.next();
+        let mut end = first.map_or(buf.len(), |i| i - 2);
+        while end > from && buf[end - 1] == 0 {
             end -= 1
         }
-        if end > 0 {
-            return Some(&n[..end]);
+        if end > from {
+            return Some(&buf[from..end]);
         }
     })
 }
@@ -68,31 +66,59 @@ pub struct Params {
     pps: Bytes,
 }
 impl Params {
-    pub fn decode(&mut self, src: &[u8], hevc: bool) -> io::Result<(bool, Bytes)> {
-        let mut out = Bytes::with_capacity(src.len() + 16);
+    pub fn decode(&mut self, src: &[u8], hevc: bool) -> io::Result<(bool, std::sync::Arc<[u8]>)> {
+        // Most access units contain a single slice. Format it directly in the
+        // shared allocation while the hardware bitstream is still locked.
+        let mut first: Option<&[u8]> = None;
+        let mut out = Bytes::new();
         let mut key = false;
         for n in nals(src) {
             let ty = if hevc { (n[0] >> 1) & 63 } else { n[0] & 31 };
-            match (hevc, ty) {
-                (true, 32) => self.vps = n.to_vec(),
-                (true, 33) | (false, 7) => self.sps = n.to_vec(),
-                (true, 34) | (false, 8) => self.pps = n.to_vec(),
-                (true, 35) | (false, 9) => {}
+            let config = match (hevc, ty) {
+                (true, 32) => &mut self.vps,
+                (true, 33) | (false, 7) => &mut self.sps,
+                (true, 34) | (false, 8) => &mut self.pps,
+                (true, 35) | (false, 9) => continue,
                 _ => {
                     key |= if hevc {
                         (16..=21).contains(&ty)
                     } else {
                         ty == 5
                     };
+                    let Some(head) = first else {
+                        first = Some(n);
+                        continue;
+                    };
+                    if out.is_empty() {
+                        out.reserve(src.len() + 16);
+                        u32b(&mut out, head.len() as u32);
+                        out.extend_from_slice(head);
+                    }
                     u32b(&mut out, n.len() as u32);
-                    out.extend(n)
+                    out.extend_from_slice(n);
+                    continue;
                 }
-            }
+            };
+            config.clear();
+            config.extend_from_slice(n)
         }
-        if out.is_empty() {
-            return Err(bad("Кодировщик вернул пустой кадр."));
+        let head = first.ok_or_else(|| bad("Кодировщик вернул пустой кадр."))?;
+        if !out.is_empty() {
+            return Ok((key, out.into()));
         }
-        Ok((key, out))
+        // The four bytes before a slice may include the tail of a parameter
+        // set. Only the copy's prefix is replaced, never the driver's storage.
+        let at = head.as_ptr() as usize - src.as_ptr() as usize;
+        if at >= 4 {
+            let mut data: std::sync::Arc<[u8]> = src[at - 4..at + head.len()].into();
+            std::sync::Arc::get_mut(&mut data).unwrap()[..4]
+                .copy_from_slice(&(head.len() as u32).to_be_bytes());
+            return Ok((key, data));
+        }
+        out.reserve_exact(head.len() + 4);
+        u32b(&mut out, head.len() as u32);
+        out.extend_from_slice(head);
+        Ok((key, out.into()))
     }
     pub fn config(&self, hevc: bool) -> io::Result<Bytes> {
         if self.sps.len() < 4 || self.pps.is_empty() {
@@ -529,6 +555,19 @@ mod tests {
         );
     }
     #[test]
+    fn mixed_slice_prefixes() {
+        let mut h = Params::default();
+        let (_, v) = h
+            .decode(&[0, 0, 0, 1, 0x41, 4, 0, 0, 1, 0x41, 7, 0], false)
+            .unwrap();
+        assert_eq!(&*v, &[0, 0, 0, 2, 0x41, 4, 0, 0, 0, 2, 0x41, 7]);
+        let mut input = [0, 0, 0, 1, 0x65, 2, 1, 3, 0, 0];
+        let (key, v) = h.decode(&input, false).unwrap();
+        input.fill(0);
+        assert!(key);
+        assert_eq!(&*v, &[0, 0, 0, 4, 0x65, 2, 1, 3]);
+    }
+    #[test]
     fn header_and_key() {
         let mut h = Params::default();
         assert!(h.config(false).is_err());
@@ -539,7 +578,7 @@ mod tests {
             )
             .unwrap();
         assert!(k);
-        assert_eq!(v, [0, 0, 0, 2, 101, 68]);
+        assert_eq!(&*v, &[0, 0, 0, 2, 101, 68]);
         assert_eq!(&h.config(false).unwrap()[..4], &[1, 100, 14, 42]);
     }
 }

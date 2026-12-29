@@ -3,8 +3,8 @@
 2 ICON "assets/armed.ico"
 3 ICON "assets/record.ico"
 1 VERSIONINFO
-FILEVERSION 0,2,1,0
-PRODUCTVERSION 0,2,1,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -14,8 +14,8 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "Flashback - Screen Recorder"
    VALUE "ProductName", "Flashback"
-   VALUE "FileVersion", "0.2.1"
-   VALUE "ProductVersion", "0.2.1"
+   VALUE "FileVersion", "0.3.0"
+   VALUE "ProductVersion", "0.3.0"
    VALUE "OriginalFilename", "Flashback.exe"
   END
  END

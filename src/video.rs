@@ -95,6 +95,7 @@ extern "C" {
         gop: u32,
         hevc: i32,
         vendor: u32,
+        compatible: u32,
         status: *mut crate::nv_status::Status,
     ) -> i32;
     fn fb_close(ctx: *mut c_void);
@@ -253,7 +254,12 @@ pub struct Camera {
     headers: Params,
     hevc: bool,
     av1: Option<crate::av1::Av1>,
-    got: bool,
+    adapter: IDXGIAdapter,
+    pub preset: u32,
+    pub compatible: bool,
+    pub vendor: u32,
+    pub gpu: String,
+    pub audio_pid: Option<u32>,
     pub w: u16,
     pub h: u16,
 }
@@ -277,6 +283,17 @@ impl Camera {
                 }
             } else {
                 resolve(&cfg.source)?
+            };
+            let audio_pid = if cfg.game_pid != 0 {
+                Some(cfg.game_pid)
+            } else if let Target::Window(hwnd) = &target {
+                let mut pid = 0;
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    *hwnd, &mut pid,
+                );
+                (pid > 0).then_some(pid)
+            } else {
+                None
             };
             let dx: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
             let (adapter, monitor) = match &target {
@@ -355,28 +372,46 @@ impl Camera {
             if w > 4096 || h > 4096 {
                 return Err("Выберите размер до 4096 × 4096.".into());
             }
-            let mut encoder = Encoder(null_mut());
-            let mut status = crate::nv_status::Status::default();
-            let rc = fb_init(
-                &mut encoder.0,
-                d.as_raw(),
-                w,
-                h,
-                cfg.fps,
-                cfg.kbps * 1000,
-                cfg.preset,
-                cfg.gop,
-                if cfg.av1 { 2 } else { cfg.hevc as i32 },
-                vendor,
-                &mut status,
-            );
+            let gpu = crate::system::string(&desc.Description);
+            let start = |compatible: bool| {
+                let mut encoder = Encoder(null_mut());
+                let mut status = crate::nv_status::Status::default();
+                let preset = if compatible { 4 } else { cfg.preset };
+                let rc = fb_init(
+                    &mut encoder.0,
+                    d.as_raw(),
+                    w,
+                    h,
+                    cfg.fps,
+                    cfg.kbps * 1000,
+                    preset,
+                    cfg.gop,
+                    if cfg.av1 { 2 } else { cfg.hevc as i32 },
+                    vendor,
+                    compatible as u32,
+                    &mut status,
+                );
+                (encoder, rc, status, preset)
+            };
+            let (mut encoder, mut rc, mut status, mut preset) = start(false);
+            let compatible = status.retry(cfg.compatible_nvenc, vendor, rc);
+            if compatible {
+                let primary = status.error(cfg, rc, &gpu, (w, h));
+                // The driver can retain the failed session. Release all its resources
+                // before making the only retry on the same D3D device and codec.
+                drop(encoder);
+                (encoder, rc, status, preset) = start(true);
+                if rc != 0 {
+                    let mut second = cfg.clone();
+                    second.preset = preset;
+                    return Err(format!(
+                        "{primary}\nПовтор P4 · {}",
+                        status.error(&second, rc, &gpu, (w, h))
+                    ));
+                }
+            }
             if rc != 0 && vendor == 0x10de && status.step != 0 {
-                return Err(status.error(
-                    cfg,
-                    rc,
-                    &crate::system::string(&desc.Description),
-                    (w, h),
-                ));
+                return Err(status.error(cfg, rc, &gpu, (w, h)));
             }
             check(rc, "запуск")?;
 
@@ -386,10 +421,25 @@ impl Camera {
                 headers: Params::default(),
                 hevc: cfg.hevc,
                 av1: cfg.av1.then(crate::av1::Av1::default),
-                got: false,
+                gpu,
+                adapter,
+                vendor,
+                preset,
+                compatible,
+                audio_pid,
                 w: w as u16,
                 h: h as u16,
             })
+        }
+    }
+    pub fn video_memory(&self) -> Option<u64> {
+        unsafe {
+            let monitor: IDXGIAdapter3 = self.adapter.cast().ok()?;
+            let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            monitor
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m)
+                .ok()?;
+            Some(m.CurrentUsage)
         }
     }
     pub fn grab(&mut self) -> Res<bool> {
@@ -397,8 +447,7 @@ impl Camera {
             Input::Duplication(desktop) => desktop.grab(&self.encoder)?,
             Input::Wgc(graphics) => graphics.grab(&self.encoder)?,
         };
-        self.got |= updated;
-        Ok(self.got)
+        Ok(updated)
     }
     pub fn codec_config(&self) -> Res<Vec<u8>> {
         if let Some(av1) = &self.av1 {
@@ -432,7 +481,7 @@ impl Camera {
                 pts,
                 track: 0,
                 key,
-                data: bytes.into(),
+                data: bytes,
             })
         }
     }

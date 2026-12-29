@@ -92,7 +92,18 @@ fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
         fps: fps as u32,
         hevc,
         av1: false,
-        audio: vec!["Mix".into(), "Game".into()],
+        audio: if span >= 30 {
+            vec!["Игра".into(), "Discord.exe".into(), "Микрофон".into()]
+        } else if hevc {
+            vec![
+                "Микс".into(),
+                "Игра".into(),
+                "Discord.exe".into(),
+                "Микрофон".into(),
+            ]
+        } else {
+            vec!["Mix".into(), "Game".into()]
+        },
         kbps: 128,
     };
     let mut writer = None;
@@ -111,14 +122,14 @@ fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
             pts,
             track: 0,
             key,
-            data: raw.into(),
+            data: raw,
         };
         w.put(&p).unwrap();
         buffer.push(p);
         while ai < pts + HZ / fps {
             let len =
                 (((ad[3] & 3) as usize) << 11) | ((ad[4] as usize) << 3) | ((ad[5] as usize) >> 5);
-            for track in 1..=2 {
+            for track in 1..=f.audio.len() {
                 let p = Sample {
                     track,
                     pts: ai,
@@ -210,7 +221,13 @@ fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
             .unwrap()
             .stdout
     };
-    for stream in ["v:0", "a:0", "a:1"] {
+    for id in 0..=f.audio.len() {
+        let label = if id == 0 {
+            "v:0".to_string()
+        } else {
+            format!("a:{}", id - 1)
+        };
+        let stream = label.as_str();
         let from = hashes("record.mkv", stream);
         assert!(from.len() > 100);
         assert_eq!(
@@ -218,6 +235,27 @@ fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
             hashes("converted.mp4", stream),
             "packet hashes for {stream}"
         );
+    }
+    let tracks = f.audio.len();
+    if span >= 30 {
+        let end = seconds * HZ;
+        for short in [5, 15] {
+            let samples = buffer.last(end, short);
+            let name = format!("last-{short}.mp4");
+            let mut small =
+                mp4::Writer::create(&dir.join(&name), f.clone(), params.config(hevc).unwrap())
+                    .unwrap();
+            small.range(end, short);
+            assert!(samples[0].key && samples[0].track == 0);
+            assert!(samples.len() < saved.len());
+            for s in &samples {
+                small.put(s).unwrap();
+            }
+            small.finish().unwrap();
+            let t = remux::duration(&dir.join(&name)).unwrap();
+            assert_eq!(t, short as u64 * HZ);
+            ff(&["-i", &name, "-map", "0", "-f", "null", "-"]);
+        }
     }
     let mut clip =
         mp4::Writer::create(&dir.join("clip.mp4"), f, params.config(hevc).unwrap()).unwrap();
@@ -245,7 +283,20 @@ fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
             .output()
             .unwrap();
         let j: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
-        assert_eq!(j["streams"].as_array().unwrap().len(), 3);
+        assert_eq!(j["streams"].as_array().unwrap().len(), 1 + tracks);
+        for stream in &j["streams"].as_array().unwrap()[1..] {
+            assert_eq!(stream["codec_name"], "aac");
+            let audio = stream["duration"].as_str().unwrap().parse::<f32>().unwrap();
+            let video = j["streams"][0]["duration"]
+                .as_str()
+                .unwrap()
+                .parse::<f32>()
+                .unwrap();
+            assert!(
+                (audio - video).abs() < 0.05,
+                "A/V length difference {audio} vs {video}"
+            );
+        }
         assert_eq!(j["streams"][0]["codec_name"], codec);
         assert_eq!(j["streams"][1]["codec_name"], "aac");
         let sec = j["format"]["duration"]
@@ -322,7 +373,7 @@ fn av1_containers() {
             pts: frames.len() as u64 * 2000,
             track: 0,
             key,
-            data: packet.into(),
+            data: packet,
         });
         rest = &rest[12 + n..];
     }

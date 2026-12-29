@@ -3,3 +3,5 @@
 *.part
 *.exe
 *.pdb
+/verifier/target/
+/dist/

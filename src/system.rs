@@ -50,7 +50,7 @@ pub fn processes() -> Vec<Proc> {
             more = Process32NextW(snap, &mut s);
         }
         CloseHandle(snap);
-        out.sort_by_key(|p| p.name.to_lowercase());
+        out.sort_by_cached_key(|p| p.name.to_lowercase());
         out
     }
 }
@@ -128,23 +128,33 @@ unsafe extern "system" fn win(h: HWND, ctx: LPARAM) -> BOOL {
     }
     1
 }
-pub fn sources() -> Vec<Source> {
+fn monitors() -> Vec<Source> {
     unsafe {
         let mut out: Vec<Source> = Vec::new();
         EnumDisplayMonitors(null_mut(), null(), Some(mon), &mut out as *mut _ as isize);
         out.sort_by_key(|s| s.id != "primary");
+        out
+    }
+}
+pub fn sources() -> Vec<Source> {
+    unsafe {
+        let mut out = monitors();
         let mut l = WinList {
             proc: processes(),
             out: vec![],
         };
         EnumWindows(Some(win), &mut l as *mut _ as isize);
-        l.out.sort_by_key(|s| s.name.to_lowercase());
+        l.out.sort_by_cached_key(|s| s.name.to_lowercase());
         out.extend(l.out);
         out
     }
 }
 pub fn resolve(id: &str) -> std::result::Result<Target, String> {
-    let all = sources();
+    let all = if id.starts_with("win:") {
+        sources()
+    } else {
+        monitors()
+    };
     // Do not fall back to a whole display if a selected window went away.
     if let Some(i) = all.iter().position(|s| s.id == id) {
         return Ok(all.into_iter().nth(i).unwrap().target);

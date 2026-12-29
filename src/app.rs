@@ -110,6 +110,9 @@ fn options(f: F) -> Vec<(String, String)> {
         }
         F::Sound(i) => {
             v.push(("off".into(), "Выкл.".into()));
+            if i == 0 {
+                v.push(("video".into(), "Только выбранное окно или игра".into()));
+            }
             if i != 1 {
                 v.push(("default".into(), "Устройство по умолчанию".into()));
                 if let Ok(list) = audio::endpoints(i == 2) {
@@ -150,6 +153,18 @@ fn refresh_labels(p: &mut Panel) {
     }
 }
 impl App {
+    fn display_timer(&self) {
+        unsafe {
+            let page = self.panel.as_ref().map(|p| p.page);
+            let watch = page == Some(11);
+            self.ctl.telemetry.visible(watch);
+            if watch || page == Some(0) && self.mode.buffer {
+                SetTimer(self.hwnd, 1, 1000, None);
+            } else {
+                KillTimer(self.hwnd, 1);
+            }
+        }
+    }
     fn invalidate(&self) {
         if self.panel.is_some() {
             unsafe {
@@ -253,6 +268,10 @@ impl App {
                 Notice::State(m) => {
                     let old = self.mode;
                     self.mode = m;
+                    if !m.active() {
+                        self.ctl.finished();
+                    }
+                    self.display_timer();
                     if !m.active() && !self.paused {
                         self.live = None;
                         self.want_buffer = false;
@@ -287,14 +306,14 @@ impl App {
     }
     fn unregister(&self) {
         unsafe {
-            for i in 0..4 {
+            for i in 0..6 {
                 UnregisterHotKey(self.hwnd, 10 + i);
             }
         }
     }
     fn register(&self, cfg: &Settings) -> Result<(), String> {
         let mut failed = vec![];
-        for (i, s) in cfg.hotkeys.iter().enumerate() {
+        for (i, s) in cfg.keys().enumerate() {
             if let Some((mods, key)) = parse_key(s) {
                 if unsafe { RegisterHotKey(self.hwnd, 10 + i as i32, mods | MOD_NOREPEAT, key) }
                     == 0
@@ -324,6 +343,11 @@ impl App {
         base.startup = self.cfg.startup;
         base.arm_on_launch = self.cfg.arm_on_launch;
         base.hotkeys = self.cfg.hotkeys.clone();
+        if next.history_seconds() == self.cfg.history_seconds()
+            && next.extra_seconds == self.cfg.extra_seconds
+        {
+            base.extra_keys = self.cfg.extra_keys.clone();
+        }
         if self.mode.active() && base != self.cfg {
             return Err("Сначала остановите запись и буфер.".into());
         }
@@ -333,7 +357,7 @@ impl App {
         {
             return Err("Перед сменой игрового профиля остановите захват.".into());
         }
-        let rebind = next.hotkeys != self.cfg.hotkeys;
+        let rebind = next.hotkeys != self.cfg.hotkeys || next.extra_keys != self.cfg.extra_keys;
         if rebind {
             self.unregister();
         }
@@ -359,7 +383,7 @@ impl App {
         }
         result?;
         if self.mode.active() && (next.gain != self.cfg.gain || next.mic != self.cfg.mic) {
-            let _ = self.ctl.tx.send(Cmd::Mix(next.gain, next.mic));
+            let _ = self.ctl.send(Cmd::Mix(next.gain, next.mic));
         }
         let hook = self.cfg.games != next.games || self.cfg.detect_games != next.detect_games;
         if self.paused && (base != self.cfg || hook && self.session().game_window != 0) {
@@ -501,16 +525,11 @@ impl App {
         }
         self.live = Some(Box::new(chosen.clone()));
         self.report("Подключение к источнику…", false, false);
-        if self
-            .ctl
-            .tx
-            .send(Cmd::Start(Box::new(chosen), buffer))
-            .is_err()
-        {
+        if let Err(e) = self.ctl.start(chosen, buffer) {
             self.mode = Mode::default();
             self.live = None;
             self.want_buffer = false;
-            self.report("Модуль записи недоступен.", true, true);
+            self.report(format!("Модуль записи недоступен · {e}"), true, true);
         }
     }
     fn selected_game(&self, window: HWND, automatic: bool) -> Option<Settings> {
@@ -543,7 +562,7 @@ impl App {
                 {
                     self.paused = false;
                     if self.mode.active() {
-                        let _ = self.ctl.tx.send(Cmd::Suspend);
+                        let _ = self.ctl.send(Cmd::Suspend);
                     } else {
                         self.live = None;
                     }
@@ -592,7 +611,7 @@ impl App {
             if let Some(live) = self.live.as_mut() {
                 live.start_muted = self.mode.muted;
             }
-            let _ = self.ctl.tx.send(Cmd::Suspend);
+            let _ = self.ctl.send(Cmd::Suspend);
         }
         self.schedule_idle();
     }
@@ -633,13 +652,15 @@ impl App {
             }
             A::Record => Cmd::Record,
             A::Arm => Cmd::Replay,
-            A::Clip => Cmd::Clip,
+            A::Clip => Cmd::Clip(None),
+            A::Quick(i) => Cmd::Clip(Some(self.session().extra_seconds[i])),
             A::Mute => Cmd::Mute,
             _ => return,
         };
-        if self.ctl.tx.send(cmd).is_err() {
-            self.mode = Mode::default();
-            self.report("Модуль записи недоступен.", true, true);
+        if !self.mode.active() {
+            self.report("Сначала включите буфер или запись.", false, true);
+        } else if self.ctl.send(cmd).is_err() {
+            self.report("Завершается сохранение записи.", false, false);
         }
     }
     fn fit(&mut self, proposed: Option<RECT>, dpi: u32) {
@@ -699,7 +720,7 @@ impl App {
                 self.panel = Some(panel);
                 self.draft = None;
                 self.fit(None, GetDpiForWindow(self.hwnd));
-                SetTimer(self.hwnd, 1, 1000, None);
+                self.display_timer();
             }
             ShowWindow(self.hwnd, SW_SHOWNORMAL);
             SetForegroundWindow(self.hwnd);
@@ -707,6 +728,7 @@ impl App {
         }
     }
     fn hide(&mut self) {
+        self.ctl.telemetry.visible(false);
         self.player = None;
         self.scan = None;
         unsafe {
@@ -793,6 +815,18 @@ impl App {
                 ),
                 opt(m.buffer),
             );
+            for (i, key) in self.cfg.extra_keys.iter().enumerate() {
+                if !key.is_empty() {
+                    add(
+                        20 + i,
+                        &format!(
+                            "Сохранить последние {} с\t{key}",
+                            self.session().extra_seconds[i]
+                        ),
+                        opt(m.buffer),
+                    );
+                }
+            }
             add(
                 5,
                 &label(
@@ -809,6 +843,7 @@ impl App {
             if self.paused {
                 add(12, "Отменить возобновление буфера", 0);
             }
+            add(13, "Диагностика", 0);
             add(10, "Обновления", 0);
             add(11, "Игры и простой", 0);
             add(9, "Галерея и монтаж", 0);
@@ -835,6 +870,11 @@ impl App {
                 2 => self.command(A::Record),
                 3 => self.command(A::Arm),
                 4 => self.command(A::Clip),
+                20 | 21 => self.command(A::Quick(n as usize - 20)),
+                13 => {
+                    self.show();
+                    self.act(A::Page(11));
+                }
                 5 => self.command(A::Mute),
                 10 => {
                     self.show();
@@ -917,6 +957,7 @@ impl App {
                     &info,
                     DIB_RGB_COLORS,
                 );
+                p.surface = Some(pix);
             }
             EndPaint(self.hwnd, &ps);
         }
@@ -984,11 +1025,16 @@ impl App {
                 if i == 2 || i == 3 {
                     refresh_labels(p);
                 }
+                if i == 11 {
+                    p.diagnostics = Default::default();
+                    p.diagnostics.refresh(&self.ctl.telemetry);
+                }
+                self.display_timer();
             }
             A::Record | A::Arm if !self.mode.active() && p.draft != self.cfg => {
                 return Err("Примените изменения или отмените их.".into())
             }
-            A::Record | A::Arm | A::Mute | A::Clip => self.command(a),
+            A::Record | A::Arm | A::Mute | A::Clip | A::Quick(_) => self.command(a),
             A::MonitorMic | A::RecordProbe | A::Listen(_) => {
                 if self.mode.active() {
                     return Err("Остановите запись и буфер для пробы.".into());
@@ -1202,6 +1248,9 @@ impl App {
                     9 => &mut c.mic.gate,
                     10 => &mut c.mic.compressor,
                     14 => &mut c.auto_update,
+                    16 => &mut c.organize,
+                    17 => &mut c.compatible_nvenc,
+                    18 => &mut c.tracks_only,
                     11 => &mut c.detect_games,
                     12 => &mut c.idle_pause,
                     13 => &mut c.games.get_mut(p.game).ok_or("Выберите игру.")?.arm,
@@ -1444,6 +1493,7 @@ impl App {
             }
             SHOW => self.show(),
             UPDATE => self.messages(),
+            WM_HOTKEY if (14..=15).contains(&w) => self.command(A::Quick(w - 14)),
             WM_HOTKEY if (10..=13).contains(&w) => {
                 self.command([A::Clip, A::Record, A::Arm, A::Mute][w - 10])
             }
@@ -1482,8 +1532,15 @@ impl App {
                     KillTimer(self.hwnd, 2);
                 }
             }
-            WM_TIMER => {
-                if self.mode.buffer
+            WM_TIMER if w == 1 => {
+                if let Some(p) = self
+                    .panel
+                    .as_mut()
+                    .filter(|p| p.page == 11 && p.modal.is_none())
+                {
+                    p.diagnostics.refresh(&self.ctl.telemetry);
+                    self.invalidate();
+                } else if self.mode.buffer
                     && self
                         .panel
                         .as_ref()

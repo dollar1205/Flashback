@@ -136,7 +136,6 @@ mod platform {
         ptr::{null, null_mut},
         sync::mpsc::{channel, Receiver},
         thread,
-        time::{Duration, Instant},
     };
     use windows_sys::Win32::{
         Foundation::*,
@@ -207,45 +206,107 @@ mod platform {
                 })
         }
     }
-    fn verify(path: &Path, tag: &str) -> Result<(), String> {
-        let gh = PathBuf::from(std::env::var_os("ProgramFiles").ok_or("Нет Program Files.")?)
-            .join("GitHub CLI")
-            .join("gh.exe");
-        let mut child = Command::new(gh)
-            .args(["attestation", "verify"])
-            .arg(path)
-            .args([
-                "--repo",
-                REPO,
-                "--signer-workflow",
-                &format!("{REPO}/.github/workflows/release.yml"),
-                "--source-ref",
-                &format!("refs/tags/{tag}"),
-                "--deny-self-hosted-runners",
-            ])
-            .env("GH_HOST", "github.com")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
+    // The verifier is pinned by THIS recorder build. Never take its hash from
+    // the same remote release as the candidate. The optional helper is not a
+    // service and is absent from hot capture paths.
+    struct Helper {
+        path: PathBuf,
+        guard: Option<fs::File>,
+        temporary: bool,
+    }
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            self.guard.take();
+            if self.temporary {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    fn helper(target: &Path) -> Result<Helper, String> {
+        let sha = option_env!("FLASHBACK_VERIFIER_SHA256").unwrap_or("");
+        let bytes = option_env!("FLASHBACK_VERIFIER_BYTES")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_default();
+        if sha.len() != 64
+            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || !(65536..=12 * 1024 * 1024).contains(&bytes)
+        {
+            return Err(
+                "Эта сборка не содержит ключевых данных проверки. Установите официальный выпуск."
+                    .into(),
+            );
+        }
+        let manifest = Download {
+            tag: format!("v{VERSION}"),
+            path: format!("/{REPO}/releases/download/v{VERSION}/FlashbackVerify.exe"),
+            bytes,
+            sha: sha.into(),
+        };
+        let path = target.with_file_name("FlashbackVerify.exe");
+        if let Ok(guard) = lock(&path, &manifest) {
+            return Ok(Helper {
+                path,
+                guard: Some(guard),
+                temporary: false,
+            });
+        }
+        let data = get(&manifest.path, bytes, true)?;
+        if !matches(&data, &manifest) {
+            return Err("Контрольная сумма модуля проверки неверна.".into());
+        }
+        let path = target.with_extension(format!("{}.verify.exe", std::process::id()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .share_mode(0)
+            .write(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        let mut helper = Helper {
+            path,
+            guard: None,
+            temporary: true,
+        };
+        let wrote = file.write_all(&data);
+        drop(file);
+        drop(data);
+        wrote.map_err(|e| e.to_string())?;
+        helper.guard = Some(lock(&helper.path, &manifest).map_err(|e| e.to_string())?);
+        Ok(helper)
+    }
+    fn verify(stage: &Staged) -> Result<(), String> {
+        let d = &stage.manifest;
+        let json = get(
+            &format!("/repos/{REPO}/attestations/sha256:{}", d.sha),
+            2 * 1024 * 1024,
+            false,
+        )
+        .map_err(|e| format!("Не удалось получить подтверждение сборки · {e}"))?;
+        let checker = helper(&stage.target)?;
+        let mut child = Command::new(&checker.path)
+            .arg(&stage.path)
+            .arg(&d.tag)
+            .arg(&d.sha)
             .creation_flags(0x08000000)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "Нужен GitHub CLI в Program Files и вход через gh auth login.")?;
-        let until = Instant::now() + Duration::from_secs(90);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(200)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(
-                        "GitHub CLI не подтвердил сборку. Проверьте вход и аттестацию.".into(),
-                    );
-                }
-            }
+            .map_err(|e| format!("Не запущен модуль проверки · {e}"))?;
+        let sent = child
+            .stdin
+            .take()
+            .is_some_and(|mut p| p.write_all(&json).is_ok());
+        drop(json);
+        use std::os::windows::io::AsRawHandle;
+        let finished =
+            sent && unsafe { WaitForSingleObject(child.as_raw_handle(), 30000) == WAIT_OBJECT_0 };
+        if !finished {
+            let _ = child.kill();
         }
+        if !child.wait().is_ok_and(|s| s.success()) || !finished {
+            return Err("Подлинность релиза не подтверждена. Обновление отменено.".into());
+        }
+        Ok(())
     }
     pub struct Staged {
         target: PathBuf,
@@ -261,7 +322,10 @@ mod platform {
     }
     fn lock(path: &Path, d: &Download) -> io::Result<fs::File> {
         let mut file = OpenOptions::new().read(true).share_mode(1).open(path)?;
-        let mut contents = Vec::with_capacity(d.bytes);
+        if file.metadata()?.len() != d.bytes as u64 {
+            return Err(io::Error::other("Неверный размер файла."));
+        }
+        let mut contents = Vec::with_capacity(d.bytes + 1);
         (&mut file)
             .take(d.bytes as u64 + 1)
             .read_to_end(&mut contents)?;
@@ -294,7 +358,7 @@ mod platform {
         drop(data);
         wrote.map_err(|e| e.to_string())?;
         stage.guard = Some(lock(&stage.path, &stage.manifest).map_err(|e| e.to_string())?);
-        verify(&stage.path, &stage.manifest.tag)?;
+        verify(&stage)?;
         Ok(stage)
     }
     pub enum ResultKind {

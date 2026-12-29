@@ -94,7 +94,8 @@ fn main() {
                 x = x.wrapping_mul(1664525).wrapping_add(1013904223);
                 q.push_back([(x as i16) / 16; 2]);
             }
-            voice::mix(
+            voice::route(
+                true,
                 [(2, &mut q)].into_iter(),
                 &mut tracks,
                 [85; 3],

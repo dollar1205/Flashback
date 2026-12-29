@@ -52,7 +52,7 @@ void fb_close(Engine *e){
     free(e);
 }
 typedef NVENCSTATUS (NVENCAPI *CreateApi)(NV_ENCODE_API_FUNCTION_LIST *);
-int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps,unsigned bitrate,unsigned profile,unsigned gop,int hevc,unsigned vendor,FbNvStatus *diag){
+int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps,unsigned bitrate,unsigned profile,unsigned gop,int hevc,unsigned vendor,unsigned compatible,FbNvStatus *diag){
     Engine *e=calloc(1,sizeof(*e));
     *out=e;
     if(!e)return -1;
@@ -83,7 +83,8 @@ int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps
     GUID codec=hevc==2?NV_ENC_CODEC_AV1_GUID:hevc?NV_ENC_CODEC_HEVC_GUID:NV_ENC_CODEC_H264_GUID;
     GUID preset=presets[profile-1];
     NV_ENC_PRESET_CONFIG c={0};
-    rc=(int)fb_nv_preset(&e->fn,e->session,codec,preset,&c,diag);
+    NV_ENC_TUNING_INFO tuning=compatible ? NV_ENC_TUNING_INFO_HIGH_QUALITY : NV_ENC_TUNING_INFO_LOW_LATENCY;
+    rc=(int)fb_nv_preset(&e->fn,e->session,codec,preset,tuning,&c,diag);
     if(rc)return rc;
     NV_ENC_CONFIG *cfg=&c.presetCfg;
     cfg->version=NV_ENC_CONFIG_VER;
@@ -94,6 +95,13 @@ int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps
     cfg->rcParams.enableLookahead=0;cfg->rcParams.lookaheadDepth=0;
     cfg->rcParams.enableTemporalAQ=0;cfg->rcParams.zeroReorderDelay=1;
     cfg->rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
+    if(compatible){
+        cfg->rcParams.enableAQ=0;
+        cfg->rcParams.enableLookahead=0;
+        cfg->rcParams.disableIadapt=0;
+        cfg->rcParams.disableBadapt=0;
+        cfg->rcParams.vbvBufferSize=cfg->rcParams.vbvInitialDelay=0;
+    }
     if(hevc==2){
         cfg->profileGUID=NV_ENC_AV1_PROFILE_MAIN_GUID;
         NV_ENC_CONFIG_AV1 *p=&cfg->encodeCodecConfig.av1Config;
@@ -113,7 +121,7 @@ int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps
     }
     NV_ENC_INITIALIZE_PARAMS init={0};
     init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=preset;
-    init.tuningInfo=NV_ENC_TUNING_INFO_LOW_LATENCY;
+    init.tuningInfo=tuning;
     init.encodeWidth=init.darWidth=init.maxEncodeWidth=w;
     init.encodeHeight=init.darHeight=init.maxEncodeHeight=h;
     init.frameRateNum=fps;init.frameRateDen=1;init.enablePTD=1;init.encodeConfig=cfg;
@@ -216,7 +224,7 @@ int fb_copy(Engine *e,ID3D11Texture2D *src,int x,int y,int show,int rotation){
     float sx=(float)e->w/sw,sy=(float)e->h/sh,s=sx<sy?sx:sy;
     D3D11_VIEWPORT vp={((float)e->w-sw*s)/2,((float)e->h-sh*s)/2,sw*s,sh*s,0,1};
     float black[4]={0,0,0,1};
-    ID3D11DeviceContext_ClearRenderTargetView(c,e->rtv,black);
+    if(vp.Width<(float)e->w||vp.Height<(float)e->h) ID3D11DeviceContext_ClearRenderTargetView(c,e->rtv,black);
     ID3D11DeviceContext_RSSetViewports(c,1,&vp);
     ID3D11DeviceContext_OMSetRenderTargets(c,1,&e->rtv,NULL);
     ID3D11DeviceContext_IASetPrimitiveTopology(c,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

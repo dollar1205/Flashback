@@ -7,7 +7,7 @@ use crate::{
     video::Camera,
 };
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
@@ -26,10 +26,9 @@ use windows_sys::Win32::{
 pub const UPDATE: u32 = 0x8000 + 22;
 pub use crate::config::Mode;
 pub enum Cmd {
-    Start(Box<Settings>, bool),
     Replay,
     Record,
-    Clip,
+    Clip(Option<u32>),
     Mute,
     Mix([u32; 3], crate::voice::VoiceSettings),
     Suspend,
@@ -47,6 +46,7 @@ struct Pipe {
     bytes: Arc<AtomicUsize>,
     saving: Arc<AtomicBool>,
     metrics: bool,
+    telemetry: Arc<crate::diagnostics::Telemetry>,
 }
 impl Pipe {
     fn send(&self, n: Notice) {
@@ -73,59 +73,75 @@ impl Pipe {
     }
 }
 pub struct Controller {
-    pub tx: Sender<Cmd>,
+    tx: Option<Sender<Cmd>>,
+    pipe: Pipe,
     pub rx: Receiver<Notice>,
     pub bytes: Arc<AtomicUsize>,
+    pub telemetry: Arc<crate::diagnostics::Telemetry>,
     worker: Option<JoinHandle<()>>,
 }
 impl Controller {
     pub fn new(window: HWND) -> Self {
-        let (tx, rx) = channel();
         let (notify, mail) = channel();
         let bytes = Arc::new(AtomicUsize::new(0));
+        let telemetry = Arc::<crate::diagnostics::Telemetry>::default();
         let pipe = Pipe {
+            telemetry: telemetry.clone(),
             window: window as usize,
             tx: notify,
             bytes: bytes.clone(),
             saving: Arc::new(AtomicBool::new(false)),
             metrics: std::env::args_os().any(|v| v == "--metrics"),
         };
-        let worker = thread::spawn(move || {
-            let mut files = vec![];
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    Cmd::Quit => break,
-                    Cmd::Suspend => continue,
-                    Cmd::Start(cfg, buffer) => {
-                        files.retain(|t: &JoinHandle<()>| !t.is_finished());
-                        let result = capture(*cfg, buffer, &rx, &pipe, &mut files);
-                        pipe.bytes.store(0, Relaxed);
-                        pipe.send(Notice::State(Mode::default()));
-                        match result {
-                            Err(e) => pipe.err(e),
-                            Ok(true) => break,
-                            _ => {}
-                        }
-                    }
-                    _ => pipe.info("Сначала включите буфер клипов или запись."),
-                }
-            }
-            for f in files {
-                let _ = f.join();
-            }
-        });
         Self {
-            tx,
+            tx: None,
+            pipe,
             rx: mail,
             bytes,
-            worker: Some(worker),
+            telemetry,
+            worker: None,
         }
     }
-    pub fn shutdown(&mut self) {
-        let _ = self.tx.send(Cmd::Quit);
+    // No capture thread, COM apartment or waitable timer in the idle tray.
+    // A session ends only after all outstanding writers have flushed.
+    pub fn start(&mut self, cfg: Settings, buffer: bool) -> Result<(), String> {
+        if self.worker.is_some() {
+            return Err("Завершается предыдущая запись.".into());
+        }
+        let (tx, rx) = channel();
+        let pipe = self.pipe.clone();
+        self.worker = Some(
+            thread::Builder::new()
+                .name("capture".into())
+                .spawn(move || {
+                    let mut files = Vec::new();
+                    let result = capture(cfg, buffer, &rx, &pipe, &mut files);
+                    pipe.bytes.store(0, Relaxed);
+                    for f in files {
+                        let _ = f.join();
+                    }
+                    pipe.send(Notice::State(Mode::default()));
+                    if let Err(e) = result {
+                        pipe.err(e);
+                    }
+                })
+                .map_err(|e| e.to_string())?,
+        );
+        self.tx = Some(tx);
+        Ok(())
+    }
+    pub fn send(&self, cmd: Cmd) -> Result<(), ()> {
+        self.tx.as_ref().ok_or(())?.send(cmd).map_err(|_| ())
+    }
+    pub fn finished(&mut self) {
+        self.tx = None;
         if let Some(t) = self.worker.take() {
             let _ = t.join();
         }
+    }
+    pub fn shutdown(&mut self) {
+        let _ = self.send(Cmd::Quit);
+        self.finished();
     }
 }
 impl Drop for Controller {
@@ -133,7 +149,7 @@ impl Drop for Controller {
         self.shutdown();
     }
 }
-fn filename(dir: &Path, clip: bool, mkv: bool) -> PathBuf {
+fn filename(cfg: &Settings, clip: bool) -> PathBuf {
     let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) }
     let prefix = if clip { "Clip" } else { "Rec" };
@@ -141,8 +157,15 @@ fn filename(dir: &Path, clip: bool, mkv: bool) -> PathBuf {
         "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{:03}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
     );
+    let dir = if cfg.organize {
+        cfg.folder
+            .join(format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay))
+            .join(crate::clips::bucket(cfg.game_exe()))
+    } else {
+        cfg.folder.clone()
+    };
     dir.join(name)
-        .with_extension(if mkv { "mkv" } else { "mp4" })
+        .with_extension(if cfg.mkv { "mkv" } else { "mp4" })
 }
 struct Disk {
     tx: SyncSender<Sample>,
@@ -150,10 +173,19 @@ struct Disk {
 fn disk_start(
     pipe: &Pipe,
     path: PathBuf,
+    organized: bool,
     f: Format,
     header: Vec<u8>,
     files: &mut Vec<JoinHandle<()>>,
 ) -> Result<Disk, String> {
+    if let Some(parent) = path.parent() {
+        (if organized {
+            crate::clips::ensure_folder(parent)
+        } else {
+            std::fs::create_dir_all(parent)
+        })
+        .map_err(|e| format!("Папка записи · {e}"))?;
+    }
     let mut writer =
         Writer::create(&path, f, header).map_err(|e| format!("Не удалось начать запись · {e}"))?;
     let (tx, rx) = sync_channel::<Sample>(128);
@@ -188,11 +220,12 @@ fn metrics(line: String) {
     }
 }
 struct Pending {
-    requested: Option<Instant>,
+    requested: Instant,
     samples: Vec<Sample>,
     until: u64,
     seconds: u32,
     header: Vec<u8>,
+    organized: bool,
     path: PathBuf,
 }
 impl Pending {
@@ -207,31 +240,32 @@ impl Pending {
         p.saving.store(true, Relaxed);
         files.push(thread::spawn(move || {
             let r = (|| {
+                if let Some(parent) = self.path.parent() {
+                    if self.organized {
+                        crate::clips::ensure_folder(parent)?;
+                    } else {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
                 let mut w = Writer::create(&self.path, fmt, self.header)?;
                 w.range(self.until, self.seconds);
-                let skip = if self.path.extension().is_some_and(|s| s == "mkv") {
-                    self.samples
-                        .iter()
-                        .rposition(|s| {
-                            s.track == 0
-                                && s.key
-                                && s.pts <= self.until.saturating_sub(self.seconds as u64 * HZ)
-                        })
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                for s in self.samples.into_iter().skip(skip) {
+                for s in self.samples {
                     w.put(&s)?;
                 }
                 w.finish()
             })();
-            if let Some(when) = self.requested {
-                metrics(format!(
-                    "clip ok={} elapsed_us={}",
-                    r.is_ok(),
-                    when.elapsed().as_micros()
-                ));
+            {
+                let elapsed = self.requested.elapsed();
+                if r.is_ok() {
+                    p.telemetry.report.lock().unwrap().save_ms = Some(elapsed.as_millis() as u64);
+                }
+                if p.metrics {
+                    metrics(format!(
+                        "clip ok={} elapsed_us={}",
+                        r.is_ok(),
+                        elapsed.as_micros()
+                    ));
+                }
             }
             p.saving.store(false, Relaxed);
             p.saved(r)
@@ -307,13 +341,20 @@ impl Sink<'_> {
                 c[2] = p.pts + 1024;
             }
         }
-        if let Some(d) = &self.disk {
-            d.tx.try_send(p.clone()).map_err(|_| {
-                "Запись остановлена. Проверьте свободное место и скорость диска.".to_string()
-            })?;
-        }
         if let Some(c) = self.pending.as_mut() {
             c.audio(&p)
+        }
+        // Ownership moves straight to the writer in record-only sessions.
+        if let Some(d) = &self.disk {
+            let send = |packet| {
+                d.tx.try_send(packet).map_err(|_| {
+                    "Запись остановлена. Проверьте свободное место и скорость диска.".to_string()
+                })
+            };
+            if self.ring.is_none() {
+                return send(p);
+            }
+            send(p.clone())?;
         }
         if let Some(r) = &mut self.ring {
             r.push(p);
@@ -328,12 +369,12 @@ fn capture(
     rx: &Receiver<Cmd>,
     pipe: &Pipe,
     files: &mut Vec<JoinHandle<()>>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
+    *pipe.telemetry.report.lock().unwrap() = Default::default();
     cfg.validate()?;
-    std::fs::create_dir_all(&cfg.folder).map_err(|e| format!("Папка записи · {e}"))?;
     let runtime = Runtime::new(cfg.tracks() != 0)?;
     let mut cam = Camera::start(&cfg)?;
-    let mut mixer = Mixer::open(&cfg)?;
+    let mut mixer = Mixer::open(&cfg, cam.audio_pid)?;
     let fmt = Format {
         w: cam.w,
         h: cam.h,
@@ -343,12 +384,38 @@ fn capture(
         audio: mixer.labels.clone(),
         kbps: cfg.audio_kbps,
     };
+    {
+        let mut r = pipe.telemetry.report.lock().unwrap();
+        r.device = cam.gpu.clone();
+        r.tracks = fmt.audio.len();
+        r.target_fps = cfg.fps;
+        r.configuration = format!(
+            "{} × {}   ·   {} FPS   ·   {}   ·   {}   ·   P{}{}",
+            cam.w,
+            cam.h,
+            cfg.fps,
+            crate::config::gpu(cam.vendor),
+            if cfg.av1 {
+                "AV1"
+            } else if cfg.hevc {
+                "HEVC"
+            } else {
+                "H.264"
+            },
+            cam.preset,
+            if cam.compatible {
+                "   ·   совместимый режим"
+            } else {
+                ""
+            }
+        );
+    }
     let mut mode = Mode {
         buffer,
         record: !buffer,
         ..Mode::default()
     };
-    let make = || Ring::new(cfg.seconds, cfg.limit_mb as usize * 1_000_000);
+    let make = || Ring::new(cfg.history_seconds(), cfg.limit_mb as usize * 1_000_000);
     let mut sink = Sink {
         ring: buffer.then(make),
         disk: None,
@@ -370,7 +437,10 @@ fn capture(
     let epoch = Instant::now();
     let fps = cfg.fps as u64;
     let (mut idx, mut key_at, mut force) = (0u64, 0u64, true);
-    let mut quitting = false;
+    let mut encoded = 0u64;
+    let mut repeated = 0u64;
+    let mut last_report = 0u64;
+    let mut window = crate::diagnostics::Window::default();
     let mut closing: Option<(Disk, u64)> = None;
     let result = (|| -> Result<(), String> {
         loop {
@@ -379,11 +449,7 @@ fn capture(
             for cmd in rx.try_iter() {
                 let old = mode;
                 match cmd {
-                    Cmd::Suspend => return Ok(()),
-                    Cmd::Quit => {
-                        quitting = true;
-                        return Ok(());
-                    }
+                    Cmd::Suspend | Cmd::Quit => return Ok(()),
                     Cmd::Replay => {
                         mode.buffer = !mode.buffer;
                         sink.ring = mode.buffer.then(make);
@@ -400,7 +466,7 @@ fn capture(
                             closing = sink.disk.take().map(|d| (d, now));
                         }
                     }
-                    Cmd::Clip => {
+                    Cmd::Clip(duration) => {
                         if !mode.buffer {
                             pipe.info("Буфер выключен. Сначала включите его в трее.");
                             continue;
@@ -409,8 +475,9 @@ fn capture(
                             pipe.info("Сохраняется предыдущий клип.");
                             continue;
                         }
-                        let requested = pipe.metrics.then(Instant::now);
-                        let samples = sink.ring.as_ref().unwrap().snapshot();
+                        let requested = Instant::now();
+                        let seconds = duration.unwrap_or(cfg.seconds);
+                        let samples = sink.ring.as_ref().unwrap().last(now, seconds);
                         if samples.is_empty() {
                             pipe.info("Буфер заполняется. Повторите через секунду.");
                             continue;
@@ -419,9 +486,10 @@ fn capture(
                             requested,
                             samples,
                             until: now,
-                            seconds: cfg.seconds,
+                            seconds,
                             header: cam.codec_config()?,
-                            path: filename(&cfg.folder, true, cfg.mkv),
+                            organized: cfg.organize,
+                            path: filename(&cfg, true),
                         });
                     }
                     Cmd::Mute => {
@@ -432,7 +500,6 @@ fn capture(
                         mode.muted = mixer.toggle_mute(now);
                     }
                     Cmd::Mix(g, mic) => mixer.configure(g, mic, now),
-                    Cmd::Start(_, _) => {}
                 }
                 if !mode.active() {
                     return Ok(());
@@ -441,25 +508,38 @@ fn capture(
                     pipe.send(Notice::State(mode))
                 }
             }
-            cam.grab()?;
+            let fresh = cam.grab()?;
             let frame = idx.max(elapsed * fps / 1_000_000_000);
             let pts = frame * HZ / fps;
+            let watching = pipe.telemetry.watching.load(Relaxed);
+            let timer = watching.then(Instant::now);
             let v = cam.encode(frame, pts, force || frame - key_at >= fps * cfg.gop as u64)?;
+            if let Some(t) = timer {
+                window.push(t.elapsed().as_micros() as u64);
+            }
+            if !fresh && idx > 0 {
+                repeated += 1
+            }
             if v.key {
                 key_at = frame
             }
             if mode.record && sink.disk.is_none() {
                 sink.disk = Some(disk_start(
                     pipe,
-                    filename(&cfg.folder, false, cfg.mkv),
+                    filename(&cfg, false),
+                    cfg.organize,
                     fmt.clone(),
                     cam.codec_config()?,
                     files,
                 )?);
             }
             sink.emit(v)?;
+            encoded += 1;
             if idx == 0 {
                 pipe.send(Notice::State(mode));
+                if cam.compatible {
+                    pipe.info("NVENC отклонил пресет. Захват запущен в совместимом режиме P4.");
+                }
             }
             for a in mixer.pump(now, false)? {
                 if let Some((disk, end)) = &closing {
@@ -478,7 +558,7 @@ fn capture(
             if sink
                 .pending
                 .as_ref()
-                .is_some_and(|p| now >= p.until + HZ / 4)
+                .is_some_and(|p| mixer.caught_up(p.until) || now >= p.until + HZ / 4)
             {
                 sink.pending.take().unwrap().write(pipe, &fmt, files);
             }
@@ -487,11 +567,39 @@ fn capture(
             }
             force = false;
             idx = frame + 1;
+            if watching && (last_report == 0 || now >= last_report + HZ / 2) {
+                let vram = cam.video_memory();
+                if let Ok(mut r) = pipe.telemetry.report.try_lock() {
+                    r.frames = encoded;
+                    r.missed = idx.saturating_sub(encoded);
+                    r.repeated = repeated;
+                    r.elapsed = epoch.elapsed().as_millis() as u64;
+                    r.vram = vram;
+                    r.encode_us = window.take();
+                    r.history_ms = sink.ring.as_ref().map_or(0, |b| b.span_ms(now));
+                    last_report = now;
+                }
+            } else if !watching && last_report != 0 {
+                window.take();
+                last_report = 0;
+            }
             let next = Duration::from_nanos(idx * 1_000_000_000 / fps);
             runtime.wait(next.saturating_sub(epoch.elapsed()));
         }
     })();
     let now = (epoch.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64;
+    {
+        let mut r = pipe.telemetry.report.lock().unwrap();
+        r.frames = encoded;
+        r.missed = idx.saturating_sub(encoded);
+        r.repeated = repeated;
+        r.elapsed = epoch.elapsed().as_millis() as u64;
+        r.history_ms = 0;
+        r.vram = None;
+        if window.n > 0 {
+            r.encode_us = window.take();
+        }
+    }
     if let Ok(packets) = mixer.pump(now, true) {
         for a in packets {
             if let Some((disk, end)) = &closing {
@@ -509,6 +617,5 @@ fn capture(
         let last = if encoded > 0 { video_pts + HZ / fps } else { 0 };
         metrics(format!("session ok={} width={} height={} fps={} kbps={} tracks={} encoded={} missed_slots={} video_end_48k={} mix_end_48k={}",result.is_ok(),fmt.w,fmt.h,cfg.fps,cfg.kbps,fmt.audio.len(),encoded,idx.saturating_sub(encoded),last,audio_end));
     }
-    result?;
-    Ok(quitting)
+    result
 }

@@ -1,0 +1,16 @@
+[package]
+name = "flashback-verify"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.88"
+
+[dependencies]
+sigstore-verify = { version = "=0.18.0", default-features = false, features=["aws-lc-rs"] }
+serde_json = "1"
+base64 = "0.23"
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
