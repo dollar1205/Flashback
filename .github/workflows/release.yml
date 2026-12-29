@@ -75,6 +75,14 @@ jobs:
           cargo +1.88.0 test --locked
           cargo +1.88.0 test --locked --test roundtrip -- --ignored
           bash tools/build-win64.sh
+          cargo +1.88.0 test --locked --target x86_64-pc-windows-gnu --bin flashback --no-run
+          cp target/x86_64-pc-windows-gnu/debug/deps/flashback-*.exe flashback-tests.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: flashback-tests.exe
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flashback-win64
@@ -127,6 +135,14 @@ jobs:
         with:
           name: flashback-win64
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+          path: tests-win
+      - name: Test timing, foreground events and the NVENC meter on Windows
+        shell: bash
+        run: |
+          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy
       - name: Check public attestation with the native Windows verifier
         working-directory: dist
         run: python ../tools/check-release.py

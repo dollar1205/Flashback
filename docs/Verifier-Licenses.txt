@@ -1,4 +1,4 @@
-FlashbackVerify.exe 0.3.0 — Third-party licenses
+FlashbackVerify.exe 0.4.0 — Third-party licenses
 Includes the locked build dependencies. Rust toolchain licenses are in the adjacent Rust files.
 
 aws-lc-rs 1.20.0   ISC AND (Apache-2.0 OR ISC)   [1]

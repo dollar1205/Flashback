@@ -141,7 +141,31 @@ fn matroska(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
                 ts = num(&block(r, n)?);
                 check(ts < 10_000_000_000_000)?;
             }
-            0xa3 if started && (5..=67108868).contains(&n) => {
+            0xa3 | 0xa0 if started && (5..=67108900).contains(&n) => {
+                let (pos, n, group) = if k == 0xa0 {
+                    // Only the bounded BlockGroup layout emitted by Flashback.
+                    // Validate lengths before indexing the original payload.
+                    check(n >= 16)?;
+                    let mut meta = [0u8; 6];
+                    r.read_exact(&mut meta)?;
+                    check(meta[..2] == [0x9b, 0x84])?;
+                    let duration = num(&meta[2..]);
+                    check(duration > 0 && duration <= u32::MAX as u64)?;
+                    let mut element = vint(r, true)?;
+                    let key = element != 0xfb;
+                    if !key {
+                        check(n >= 22 && vint(r, false)? == 4)?;
+                        r.seek_relative(4)?;
+                        element = vint(r, true)?;
+                    }
+                    check(element == 0xa1)?;
+                    let len = vint(r, false)?;
+                    let payload = r.stream_position()?;
+                    check((5..=67108868).contains(&len) && payload + len == pos + n)?;
+                    (payload, len, Some((key, (duration * 48 + 5) / 10)))
+                } else {
+                    (pos, n, None)
+                };
                 let mut h = [0; 4];
                 r.read_exact(&mut h)?;
                 if h[0] < 129 || h[0] as usize > 129 + t.names.len() || h[3] & 6 != 0 {
@@ -153,8 +177,9 @@ fn matroska(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
                     break;
                 }
                 let time = (stamp * 48 + 5) / 10;
+                check(track == 0 || group.is_none())?;
                 let dt = if track == 0 {
-                    HZ / t.fps.max(1) as u64
+                    group.map_or(HZ / t.fps.max(1) as u64, |g| g.1)
                 } else {
                     1024
                 };
@@ -164,7 +189,7 @@ fn matroska(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
                     len: n as u32 - 4,
                     time,
                     track,
-                    key: h[3] & 128 != 0,
+                    key: group.map_or(h[3] & 128 != 0, |g| g.0),
                 });
                 r.seek_relative(n as i64 - 4)?;
             }
@@ -277,8 +302,9 @@ fn iso(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
             let count = num(&run[..4]) as usize;
             let dt = num(&run[4..]);
             check(dt > 0 && count + j <= sizes.len() / 4)?;
-            if i == 0 && t.fps == 0 {
-                t.fps = ((HZ + dt / 2) / dt).clamp(1, 240) as u32;
+            if i == 0 {
+                // A quiet start may be represented by one long first sample.
+                t.fps = t.fps.max(((HZ + dt / 2) / dt).clamp(1, 240) as u32);
             }
             check(time.abs_diff(0) < 1 << 50 && count as u64 * dt < 1 << 50)?;
             for _ in 0..count {

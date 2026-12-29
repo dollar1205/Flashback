@@ -31,6 +31,7 @@ pub struct Settings {
     pub extra_keys: [String; 2],
     pub extra_seconds: [u32; 2],
     pub organize: bool,
+    pub eco_buffer: bool,
     pub tracks_only: bool,
     pub compatible_nvenc: bool,
     #[serde(skip)]
@@ -159,6 +160,7 @@ impl Default for Settings {
             extra_keys: Default::default(),
             extra_seconds: [15, 60],
             organize: false,
+            eco_buffer: true,
             tracks_only: false,
             compatible_nvenc: true,
             game_exe: String::new(),
@@ -464,6 +466,15 @@ mod tests {
         assert!(c.validate().is_ok());
         c.sound[0] = "exe:discord.exe".into();
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn economy_migrates_and_can_be_disabled() {
+        let mut c: Settings = serde_json::from_str(r#"{"fps":90,"preset":7}"#).unwrap();
+        assert!(c.eco_buffer);
+        assert_eq!((c.fps, c.preset), (90, 7));
+        c.eco_buffer = false;
+        let next: Settings = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(next, c);
     }
     #[test]
     fn independent_hotkeys() {

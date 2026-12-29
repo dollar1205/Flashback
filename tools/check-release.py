@@ -46,28 +46,80 @@ with tempfile.TemporaryDirectory() as tmp:
     candidate.write_bytes(exe.read_bytes()+b'!')
     assert check(candidate,tag,bundle).returncode != 0
 print('Windows verifier accepted signed build, rejected wrong tag and changed bytes')
-# Exercise the actual startup handshake. A Windows worker without Explorer
-# cannot create a notification icon, so explicitly report that case.
-if not ct.windll.user32.FindWindowW('Shell_TrayWnd',None):
-    print('No Explorer tray on this Windows worker. Startup handshake skipped.')
-else:
+
+def snapshot(app,kernel):
+    # Current working set and private commit, not VRAM or peak memory.
+    class Memory(ct.Structure):
+        _fields_=[('size',ct.c_uint32),('faults',ct.c_uint32),
+                  ('peak',ct.c_size_t),('working',ct.c_size_t),
+                  ('pool',ct.c_size_t*4),('commit',ct.c_size_t),
+                  ('peak_commit',ct.c_size_t),('private',ct.c_size_t)]
+    mem=Memory()
+    mem.size=ct.sizeof(mem)
+    h=ct.c_void_p(int(app._handle))
+    handles=ct.c_uint32()
+    times=[ct.c_uint64() for _ in range(4)]
+    if not kernel.K32GetProcessMemoryInfo(h,ct.byref(mem),mem.size):
+        raise ct.WinError()
+    if not kernel.GetProcessHandleCount(h,ct.byref(handles)):
+        raise ct.WinError()
+    if not kernel.GetProcessTimes(h,*[ct.byref(t) for t in times]):
+        raise ct.WinError()
+    return {'working_bytes':mem.working,'private_bytes':mem.private,'handles':handles.value,
+            'cpu_ticks':times[2].value+times[3].value}
+
+def tray(binary,version):
     kernel=ct.windll.kernel32
     kernel.CreateEventW.restype=ct.c_void_p
     event=ct.c_void_p(kernel.CreateEventW(None,1,0,f'Local\\Flashback.Ready.{os.getpid()}'))
     if not event:
         raise ct.WinError()
     try:
+        kernel.ResetEvent(event)
         with tempfile.TemporaryDirectory() as tmp:
-            environment={**os.environ,'LOCALAPPDATA':tmp,'FLASHBACK_TRIAL_PID':str(os.getpid())}
-            with subprocess.Popen([str(exe),'--tray'],env=environment) as app:
+            env={**os.environ,'LOCALAPPDATA':tmp,'FLASHBACK_TRIAL_PID':str(os.getpid())}
+            with subprocess.Popen([str(binary),'--tray'],env=env,cwd=tmp) as app:
                 try:
                     assert kernel.WaitForSingleObject(event,20000)==0, 'tray was not ready'
                     time.sleep(2)
                     assert app.poll() is None
                     assert Path(tmp,'Flashback','settings.json').is_file()
-                    print('Windows tray acknowledged startup and remained alive')
+                    print(version,'Windows tray acknowledged startup and remained alive')
+                    try:
+                        before=snapshot(app,kernel)
+                        start=time.perf_counter()
+                        time.sleep(8)
+                        after=snapshot(app,kernel)
+                        seconds=time.perf_counter()-start
+                        used=after['cpu_ticks']-before['cpu_ticks']
+                        print('TRAY_SAMPLE',version,json.dumps(dict(before=before,after=after,
+                              cpu_ms=used/10000,seconds=round(seconds,3),cores=os.cpu_count())))
+                    except (OSError,AttributeError) as err:
+                        print('No timing counters:',err)
+                    assert app.poll() is None
                 finally:
                     if app.poll() is None:
                         app.terminate()
     finally:
         kernel.CloseHandle(event)
+
+# Use the actual 0.3.0 binary, with the published, independently checked digest.
+# Failure to retrieve this optional reference must never skip the release test.
+if not ct.windll.user32.FindWindowW('Shell_TrayWnd',None):
+    print('No Explorer tray on this Windows worker. Startup handshake skipped.')
+else:
+    if tag=='v0.4.0':
+        with tempfile.TemporaryDirectory() as tmp:
+            ref=Path(tmp,'Flashback.exe')
+            previous=f'https://github.com/{repo}/releases/download/v0.3.0/Flashback.exe'
+            try:
+                with urlopen(Request(previous,headers={'User-Agent':'Flashback-Update'}),timeout=30) as r:
+                    data=r.read(2875904+1)
+                if sha256(data).hexdigest()=='3ea8c9e1eef0a8071de7c37838a1182da218137927ab5b80e6d65cd0beba1d63':
+                    ref.write_bytes(data)
+                    tray(ref,'v0.3.0')
+                else:
+                    print('Reference checksum mismatch, reference not started.')
+            except (OSError,AssertionError) as err:
+                print('Reference comparison unavailable:',err)
+    tray(exe,tag)

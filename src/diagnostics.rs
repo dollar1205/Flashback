@@ -1,4 +1,4 @@
-// No timer or polling thread. The UI requests counters only while visible.
+// The UI requests counters only while the diagnostics page is visible.
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -13,6 +13,9 @@ pub struct Report {
     pub configuration: String,
     pub frames: u64,
     pub missed: u64,
+    pub held: u64,
+    pub eco: bool,
+    pub nvidia: Option<(u32, i32)>,
     pub repeated: u64,
     pub elapsed: u64,
     pub vram: Option<u64>,
@@ -62,9 +65,23 @@ pub struct Display {
     pub report: Report,
     pub cpu: Option<f64>,
     pub ram: Option<f64>,
+    pub nvenc: Option<u32>,
+    pub rate: Option<f64>,
+    #[cfg(windows)]
+    meter: Option<crate::nvml::Subscription>,
+    prior: Option<(u64, u64)>,
     last: Option<(Instant, u64)>,
 }
 impl Display {
+    fn frame_rate(&mut self) {
+        let r = &self.report;
+        let old = self.prior.replace((r.elapsed, r.frames));
+        self.rate = old.and_then(|(ms, n)| {
+            let dt = r.elapsed.checked_sub(ms)?;
+            let frames = r.frames.checked_sub(n)?;
+            (dt >= 200).then(|| frames as f64 * 1000.0 / dt as f64)
+        });
+    }
     fn sample(&mut self, t: Instant, ticks: u64, processors: u32) {
         if let Some((time, prev)) = self.last.replace((t, ticks)) {
             let seconds = t.duration_since(time).as_secs_f64();
@@ -77,6 +94,8 @@ impl Display {
     pub fn refresh(&mut self, telemetry: &Telemetry) {
         use windows_sys::Win32::{Foundation::FILETIME, System::Threading::*};
         self.report = telemetry.read();
+        self.frame_rate();
+        self.nvenc = crate::nvml::Subscription::tick(&mut self.meter, self.report.nvidia);
         self.ram = crate::system::working_set_mb();
         unsafe {
             let mut t: [FILETIME; 4] = std::mem::zeroed();
@@ -103,6 +122,22 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_fps_tracks_quiet_window_and_reset() {
+        let mut d = Display::default();
+        d.frame_rate();
+        d.report.frames = 60;
+        d.report.elapsed = 1000;
+        d.frame_rate();
+        assert_eq!(d.rate, Some(60.));
+        d.report.elapsed = 2000;
+        d.frame_rate();
+        assert_eq!(d.rate, Some(0.));
+        d.report.elapsed = 250;
+        d.report.frames = 1;
+        d.frame_rate();
+        assert_eq!(d.rate, None);
+    }
     #[test]
     fn process_time_and_frame_window() {
         let mut v = Display::default();

@@ -1,5 +1,6 @@
 use crate::{
     audio::Mixer,
+    cadence::{economical, Cadence, Submit},
     config::Settings,
     container::Writer,
     mp4::Format,
@@ -27,6 +28,7 @@ pub const UPDATE: u32 = 0x8000 + 22;
 pub use crate::config::Mode;
 pub enum Cmd {
     Replay,
+    Economy { enabled: bool, game: bool },
     Record,
     Clip(Option<u32>),
     Mute,
@@ -248,10 +250,7 @@ impl Pending {
                     }
                 }
                 let mut w = Writer::create(&self.path, fmt, self.header)?;
-                w.range(self.until, self.seconds);
-                for s in self.samples {
-                    w.put(&s)?;
-                }
+                w.replay(self.samples, self.until, self.seconds)?;
                 w.finish()
             })();
             {
@@ -387,6 +386,7 @@ fn capture(
     {
         let mut r = pipe.telemetry.report.lock().unwrap();
         r.device = cam.gpu.clone();
+        r.nvidia = (cam.vendor == 0x10de).then_some(cam.luid);
         r.tracks = fmt.audio.len();
         r.target_fps = cfg.fps;
         r.configuration = format!(
@@ -424,7 +424,7 @@ fn capture(
         pipe,
     };
     let start = Instant::now();
-    while !cam.grab()? {
+    while !cam.grab(0, false)? {
         if start.elapsed() > Duration::from_secs(5) {
             return Err("Нет кадров. Проверьте, что окно открыто и захват разрешён.".into());
         }
@@ -436,20 +436,31 @@ fn capture(
     }
     let epoch = Instant::now();
     let fps = cfg.fps as u64;
-    let (mut idx, mut key_at, mut force) = (0u64, 0u64, true);
+    let mut rate = Cadence::new(fps, cfg.gop);
+    let mut enabled = cfg.eco_buffer;
+    let mut game = cfg.game_window != 0;
+    let mut force = true;
     let mut encoded = 0u64;
     let mut repeated = 0u64;
     let mut last_report = 0u64;
+    let mut cleanup = fps * 10;
     let mut window = crate::diagnostics::Window::default();
     let mut closing: Option<(Disk, u64)> = None;
     let result = (|| -> Result<(), String> {
         loop {
-            let elapsed = epoch.elapsed().as_nanos() as u64;
-            let now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
+            let mut elapsed = epoch.elapsed().as_nanos() as u64;
+            let mut now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
             for cmd in rx.try_iter() {
                 let old = mode;
                 match cmd {
                     Cmd::Suspend | Cmd::Quit => return Ok(()),
+                    Cmd::Economy {
+                        enabled: on,
+                        game: focus,
+                    } => {
+                        enabled = on;
+                        game = focus;
+                    }
                     Cmd::Replay => {
                         mode.buffer = !mode.buffer;
                         sink.ring = mode.buffer.then(make);
@@ -508,39 +519,52 @@ fn capture(
                     pipe.send(Notice::State(mode))
                 }
             }
-            let fresh = cam.grab()?;
-            let frame = idx.max(elapsed * fps / 1_000_000_000);
-            let pts = frame * HZ / fps;
+            let eco = economical(enabled, mode.buffer, mode.record, game);
+            let arrival = rate.next.max(elapsed * fps / 1_000_000_000);
+            let wait = rate.wait_ms(arrival, eco, force, !fmt.audio.is_empty());
+            let fresh = cam.grab(wait, eco)?;
+            if wait > 0 {
+                elapsed = epoch.elapsed().as_nanos() as u64;
+                now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
+            }
+            let frame = arrival.max(elapsed * fps / 1_000_000_000);
+            let submit = rate.decide(arrival, frame, fresh, force, eco);
             let watching = pipe.telemetry.watching.load(Relaxed);
-            let timer = watching.then(Instant::now);
-            let v = cam.encode(frame, pts, force || frame - key_at >= fps * cfg.gop as u64)?;
-            if let Some(t) = timer {
-                window.push(t.elapsed().as_micros() as u64);
-            }
-            if !fresh && idx > 0 {
-                repeated += 1
-            }
-            if v.key {
-                key_at = frame
-            }
-            if mode.record && sink.disk.is_none() {
-                sink.disk = Some(disk_start(
-                    pipe,
-                    filename(&cfg, false),
-                    cfg.organize,
-                    fmt.clone(),
-                    cam.codec_config()?,
-                    files,
-                )?);
-            }
-            sink.emit(v)?;
-            encoded += 1;
-            if idx == 0 {
-                pipe.send(Notice::State(mode));
-                if cam.compatible {
-                    pipe.info("NVENC отклонил пресет. Захват запущен в совместимом режиме P4.");
+            if submit != Submit::Hold {
+                let pts = frame * HZ / fps;
+                let timer = watching.then(Instant::now);
+                // Keep hardware timestamps on the presentation clock, including
+                // unsubmitted slots. NVENC numbers pictures separately.
+                let v = cam.encode(frame, pts, submit == Submit::Key)?;
+                if let Some(t) = timer {
+                    window.push(t.elapsed().as_micros() as u64);
+                }
+                if !fresh && encoded > 0 {
+                    repeated += 1;
+                }
+                if v.key {
+                    rate.keyframe(frame);
+                }
+                if mode.record && sink.disk.is_none() {
+                    sink.disk = Some(disk_start(
+                        pipe,
+                        filename(&cfg, false),
+                        cfg.organize,
+                        fmt.clone(),
+                        cam.codec_config()?,
+                        files,
+                    )?);
+                }
+                sink.emit(v)?;
+                encoded += 1;
+                if encoded == 1 {
+                    pipe.send(Notice::State(mode));
+                    if cam.compatible {
+                        pipe.info("NVENC отклонил пресет. Захват запущен в совместимом режиме P4.");
+                    }
                 }
             }
+            // WASAPI and queued clip writes always advance, including on Hold.
             for a in mixer.pump(now, false)? {
                 if let Some((disk, end)) = &closing {
                     if a.pts < *end {
@@ -562,16 +586,18 @@ fn capture(
             {
                 sink.pending.take().unwrap().write(pipe, &fmt, files);
             }
-            if idx % (fps * 10) == 0 {
+            if rate.next >= cleanup {
+                cleanup = rate.next + fps * 10;
                 files.retain(|t| !t.is_finished())
             }
             force = false;
-            idx = frame + 1;
             if watching && (last_report == 0 || now >= last_report + HZ / 2) {
                 let vram = cam.video_memory();
                 if let Ok(mut r) = pipe.telemetry.report.try_lock() {
                     r.frames = encoded;
-                    r.missed = idx.saturating_sub(encoded);
+                    r.missed = rate.missed;
+                    r.held = rate.held;
+                    r.eco = eco;
                     r.repeated = repeated;
                     r.elapsed = epoch.elapsed().as_millis() as u64;
                     r.vram = vram;
@@ -583,7 +609,7 @@ fn capture(
                 window.take();
                 last_report = 0;
             }
-            let next = Duration::from_nanos(idx * 1_000_000_000 / fps);
+            let next = Duration::from_nanos(rate.next * 1_000_000_000 / fps);
             runtime.wait(next.saturating_sub(epoch.elapsed()));
         }
     })();
@@ -591,7 +617,10 @@ fn capture(
     {
         let mut r = pipe.telemetry.report.lock().unwrap();
         r.frames = encoded;
-        r.missed = idx.saturating_sub(encoded);
+        r.missed = rate.missed;
+        r.held = rate.held;
+        r.nvidia = None;
+        r.eco = false;
         r.repeated = repeated;
         r.elapsed = epoch.elapsed().as_millis() as u64;
         r.history_ms = 0;
@@ -615,7 +644,7 @@ fn capture(
     }
     if let Some([encoded, video_pts, audio_end]) = sink.counts {
         let last = if encoded > 0 { video_pts + HZ / fps } else { 0 };
-        metrics(format!("session ok={} width={} height={} fps={} kbps={} tracks={} encoded={} missed_slots={} video_end_48k={} mix_end_48k={}",result.is_ok(),fmt.w,fmt.h,cfg.fps,cfg.kbps,fmt.audio.len(),encoded,idx.saturating_sub(encoded),last,audio_end));
+        metrics(format!("session ok={} width={} height={} fps={} kbps={} tracks={} encoded={} missed_slots={} saved_slots={} video_end_48k={} mix_end_48k={}",result.is_ok(),fmt.w,fmt.h,cfg.fps,cfg.kbps,fmt.audio.len(),encoded,rate.missed,rate.held,last,audio_end));
     }
     result
 }

@@ -141,6 +141,7 @@ pub struct Desktop {
     session: Option<IDXGIOutputDuplication>,
     pointer: Pointer,
     cursor: bool,
+    have_surface: bool,
     rotation: i32,
     recovery: Option<(Instant, Instant)>,
 }
@@ -153,6 +154,7 @@ impl Desktop {
             monitor,
             device,
             cursor,
+            have_surface: false,
             rotation,
             pointer: Pointer::default(),
             recovery: None,
@@ -160,6 +162,7 @@ impl Desktop {
     }
     fn lost(&mut self) {
         self.session = None;
+        self.have_surface = false;
         self.pointer = Pointer::default();
         let now = Instant::now();
         let first = self.recovery.map_or(now, |(first, _)| first);
@@ -200,7 +203,7 @@ impl Desktop {
             Err(e) => Err(problem(e)),
         }
     }
-    pub fn grab(&mut self, encoder: &Encoder) -> Res<bool> {
+    pub fn grab(&mut self, encoder: &Encoder, timeout: u32) -> Res<bool> {
         if !self.restore()? {
             return Ok(false);
         }
@@ -210,7 +213,7 @@ impl Desktop {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut surface = None;
         unsafe {
-            match dup.AcquireNextFrame(0, &mut info, &mut surface) {
+            match dup.AcquireNextFrame(timeout, &mut info, &mut surface) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -221,15 +224,26 @@ impl Desktop {
             }
             // ReleaseFrame is unconditional after a successful acquire, including on a
             // failed interface query, allocation error or a failed GPU copy.
-            let copied = (|| {
+            // Pointer-only notifications have LastPresentTime == 0. If the
+            // pointer is excluded or stays hidden, the target texture is valid.
+            let copied = (|| -> Res<bool> {
+                let previous = self.pointer.pos;
+                if self.cursor {
+                    self.pointer.update(dup, &info, encoder);
+                }
+                let pos = self.pointer.pos;
+                let visible_change = self.cursor
+                    && (previous.Visible != pos.Visible
+                        || pos.Visible.as_bool()
+                            && (info.PointerShapeBufferSize > 0
+                                || previous.Position != pos.Position));
+                if self.have_surface && info.LastPresentTime == 0 && !visible_change {
+                    return Ok(false);
+                }
                 let raw = surface
                     .as_ref()
                     .ok_or("DXGI не вернул изображение монитора.")?;
                 let tex: ID3D11Texture2D = raw.cast().map_err(problem)?;
-                if self.cursor {
-                    self.pointer.update(dup, &info, encoder)
-                }
-                let pos = self.pointer.pos;
                 let draw = self.cursor && pos.Visible.as_bool() && self.pointer.valid;
                 check(
                     fb_copy(
@@ -241,7 +255,8 @@ impl Desktop {
                         self.rotation,
                     ),
                     "DXGI / масштабирование",
-                )
+                )?;
+                Ok(true)
             })();
             drop(surface);
             if let Err(e) = dup.ReleaseFrame() {
@@ -251,9 +266,10 @@ impl Desktop {
                 }
                 return Err(problem(e));
             }
-            copied?;
+            let updated = copied?;
+            self.have_surface |= updated;
             self.recovery = None;
-            Ok(true)
+            Ok(updated)
         }
     }
 }

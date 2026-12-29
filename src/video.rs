@@ -141,6 +141,7 @@ struct Graphics {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     device: IDirect3DDevice,
+    previous_time: Option<i64>,
     size: SizeInt32,
 }
 impl Drop for Graphics {
@@ -193,13 +194,14 @@ impl Graphics {
                 session,
                 pool,
                 device,
+                previous_time: None,
                 size,
             };
             camera.session.StartCapture().map_err(err)?;
             Ok(camera)
         }
     }
-    fn grab(&mut self, encoder: &Encoder) -> Res<bool> {
+    fn grab(&mut self, encoder: &Encoder, eco: bool) -> Res<bool> {
         unsafe {
             if self.closed.load(Ordering::Acquire) {
                 return Err("Источник захвата закрыт.".into());
@@ -225,8 +227,25 @@ impl Graphics {
                             .Recreate(&self.device, PIXEL, 2, size)
                             .map_err(err)?;
                         self.size = size;
+                        self.previous_time = None;
                     }
                 } else {
+                    // Avoid a second copy for the same WGC presentation. A
+                    // missing/zero timestamp must never suppress a new frame.
+                    let stamp = if eco {
+                        frame
+                            .SystemRelativeTime()
+                            .ok()
+                            .map(|t| t.Duration)
+                            .filter(|x| *x > 0)
+                    } else {
+                        None
+                    };
+                    if stamp.is_some() && self.previous_time == stamp {
+                        frame.Close().map_err(err)?;
+                        return Ok(false);
+                    }
+                    self.previous_time = stamp;
                     let access: IDirect3DDxgiInterfaceAccess =
                         frame.Surface().and_then(|x| x.cast()).map_err(err)?;
                     let tex: ID3D11Texture2D = access.GetInterface().map_err(err)?;
@@ -259,6 +278,7 @@ pub struct Camera {
     pub compatible: bool,
     pub vendor: u32,
     pub gpu: String,
+    pub luid: (u32, i32),
     pub audio_pid: Option<u32>,
     pub w: u16,
     pub h: u16,
@@ -423,6 +443,7 @@ impl Camera {
                 av1: cfg.av1.then(crate::av1::Av1::default),
                 gpu,
                 adapter,
+                luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
                 vendor,
                 preset,
                 compatible,
@@ -442,10 +463,10 @@ impl Camera {
             Some(m.CurrentUsage)
         }
     }
-    pub fn grab(&mut self) -> Res<bool> {
+    pub fn grab(&mut self, timeout: u32, eco: bool) -> Res<bool> {
         let updated = match &mut self.input {
-            Input::Duplication(desktop) => desktop.grab(&self.encoder)?,
-            Input::Wgc(graphics) => graphics.grab(&self.encoder)?,
+            Input::Duplication(desktop) => desktop.grab(&self.encoder, timeout)?,
+            Input::Wgc(graphics) => graphics.grab(&self.encoder, eco)?,
         };
         Ok(updated)
     }

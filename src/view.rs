@@ -2044,12 +2044,13 @@ impl Canvas<'_> {
             &c.folder.display().to_string(),
         );
         self.button(Action::Browse, 570, 150, 148, 39, "Изменить", 0);
-        self.panel(26, 202, 692, 209);
+        self.panel(26, 198, 692, 220);
         for (i, (id, label, on)) in [
             (2, "Запускать в трее при входе в Windows", c.startup),
             (3, "Включать буфер при запуске", c.arm_on_launch),
             (4, "Показывать уведомления", c.notify),
             (16, "Папки по дате и игре", c.organize),
+            (19, "Экономия буфера вне игр · адаптивный FPS", c.eco_buffer),
             (
                 17,
                 "NVENC · повтор с P4 при отказе пресета",
@@ -2059,10 +2060,10 @@ impl Canvas<'_> {
         .into_iter()
         .enumerate()
         {
-            let y = 206 + i as i32 * 41;
+            let y = 200 + i as i32 * 36;
             self.toggle(id, 45, y, 653, label, on);
-            if i < 4 {
-                self.rect(45, y + 37, 653, 1, 0, EDGE);
+            if i < 5 {
+                self.rect(45, y + 34, 653, 1, 0, EDGE);
             }
         }
         self.button(Action::Page(7), 26, 427, 218, 42, "Игры и простой", 0);
@@ -2084,6 +2085,8 @@ impl Canvas<'_> {
                 "—".to_string()
             }
         };
+        let eco = r.eco;
+        let pending_nv = r.nvidia.is_some() && display.nvenc.is_none();
         let encode = r.encode_us.map(|(mean, _)| mean as f64 / 1000.);
         let overload = encode.is_some_and(|v| v * r.target_fps as f64 >= 1000.);
         let cells = [
@@ -2094,7 +2097,24 @@ impl Canvas<'_> {
                 value(r.vram.map(|v| v as f64 / 1e6), "МБ"),
                 false,
             ),
-            ("FPS записи · среднее", value(r.fps(), ""), false),
+            (
+                "NVENC · вся карта",
+                if running {
+                    display
+                        .nvenc
+                        .map_or_else(|| "—".to_string(), |n| format!("{n} %"))
+                } else {
+                    "—".to_string()
+                },
+                false,
+            ),
+            (
+                "FPS сейчас",
+                value(if running { display.rate } else { None }, ""),
+                false,
+            ),
+            ("FPS · среднее", value(r.fps(), ""), false),
+            ("Сэкономлено кадров", count(r.held), false),
             ("Пропуски по таймеру", count(r.missed), r.missed > 0),
             ("Повторы изображения", count(r.repeated), false),
             ("Кодирование кадра", value(encode, "мс"), overload),
@@ -2133,12 +2153,12 @@ impl Canvas<'_> {
         self.txt(26, 169, 690, 13, false, MUTED, &subtitle);
         for (i, (name, v, alert)) in cells.into_iter().enumerate() {
             let x = 26 + (i as i32 % 3) * 234;
-            let y = 190 + (i as i32 / 3) * 82;
-            self.panel(x, y, 224, 73);
-            self.txt(x + 13, y + 20, 198, 13, false, MUTED, name);
+            let y = 185 + (i as i32 / 3) * 64;
+            self.panel(x, y, 224, 58);
+            self.txt(x + 13, y + 16, 198, 13, false, MUTED, name);
             self.txt(
                 x + 13,
-                y + 48,
+                y + 39,
                 198,
                 17,
                 true,
@@ -2154,14 +2174,27 @@ impl Canvas<'_> {
             true,
             GREEN,
             if running {
-                "Текущий сеанс  ·  обновление раз в секунду"
+                if eco {
+                    "Буфер  ·  адаптивный FPS  ·  обновление раз в секунду"
+                } else {
+                    "Полная частота  ·  обновление раз в секунду"
+                }
             } else if available {
                 "Захват остановлен  ·  итог последнего сеанса"
             } else {
                 "Ожидание захвата"
             },
         );
-        self.txt(26,474,692,12,false,MUTED,if overload{"Время кодирования превысило интервал кадра. Снизьте FPS или выберите более быстрый пресет."}else{"Повторы при неподвижном экране нормальны. FPS записи измеряется отдельно от FPS игры."});
+        let hint = if overload {
+            "Кодирование дольше интервала кадра. Снизьте FPS или выберите более быстрый пресет."
+        } else if running && pending_nv {
+            "Нет показания NVENC. Доступность счётчика зависит от драйвера NVIDIA."
+        } else if running && eco {
+            "На статичном экране FPS снижается. NVENC учитывает все программы на видеокарте."
+        } else {
+            "FPS относится к записи. NVENC показывает загрузку кодировщика всеми программами."
+        };
+        self.txt(26, 474, 692, 12, false, MUTED, hint);
     }
     fn field_dummy(&mut self, x: i32, y: i32, k: &str, v: &str) {
         self.txt(x, y + 8, 496, 13, false, MUTED, k);
@@ -2409,7 +2442,7 @@ mod tests {
                 _ => ProbeState::Idle,
             };
             let mode = Mode {
-                buffer: i == 6 || i == 11,
+                buffer: i == 6 || i == 11 || i == 21,
                 ..Mode::default()
             };
             if i == 12 {
@@ -2477,6 +2510,20 @@ mod tests {
             }
             if i == 21 {
                 p.page = 11;
+                // Synthetic display fixture, never used by live diagnostics.
+                let d = &mut p.diagnostics;
+                d.report.target_fps = 60;
+                d.report.eco = true;
+                d.report.device = "Тест интерфейса".into();
+                d.report.configuration =
+                    "1920 × 1080   ·   60 FPS   ·   NVENC   ·   H.264   ·   P4".into();
+                d.report.tracks = 2;
+                d.report.elapsed = 60000;
+                d.report.frames = 2400;
+                d.report.held = 1200;
+                d.report.nvidia = Some((1, 0));
+                d.nvenc = Some(37);
+                d.rate = Some(10.);
             }
             if i == 22 {
                 p.page = 2;
@@ -2489,6 +2536,9 @@ mod tests {
                 p.draft.extra_keys = ["F5".into(), "Ctrl+F6".into()];
             }
             let im = render(&mut p, &c, mode, 49_500_000, 1.0);
+            if i == 5 {
+                assert_eq!(p.at(678, 360), Some(Action::Toggle(19)));
+            }
             if i == 21 {
                 assert_eq!(p.at(588, 130), Some(Action::Page(5)));
             }

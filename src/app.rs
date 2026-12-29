@@ -268,6 +268,9 @@ impl App {
                 Notice::State(m) => {
                     let old = self.mode;
                     self.mode = m;
+                    if old.buffer != m.buffer || old.record != m.record {
+                        self.refresh_economy();
+                    }
                     if !m.active() {
                         self.ctl.finished();
                     }
@@ -334,6 +337,7 @@ impl App {
         let mut base = next.clone();
         base.gain = self.cfg.gain;
         base.mic = self.cfg.mic;
+        base.eco_buffer = self.cfg.eco_buffer;
         base.idle_pause = self.cfg.idle_pause;
         base.idle_minutes = self.cfg.idle_minutes;
         base.games.clone_from(&self.cfg.games);
@@ -400,6 +404,7 @@ impl App {
             crate::games::watch(0);
             self.hook_games();
         }
+        self.refresh_economy();
         self.schedule_idle();
         self.report("Настройки сохранены", false, false);
         Ok(())
@@ -511,6 +516,24 @@ impl App {
             self.report("Не удалось подключить события игровых окон.", true, true)
         }
     }
+    fn refresh_economy(&mut self) {
+        let eligible = self.mode.buffer && !self.mode.record && self.cfg.eco_buffer;
+        let ok = self.hooks.foreground(self.hwnd, eligible);
+        if self.mode.buffer && !self.mode.record {
+            let h = unsafe { GetForegroundWindow() };
+            let _ = self.ctl.send(Cmd::Economy {
+                enabled: eligible && ok,
+                game: eligible && crate::games::protected_foreground(h, &self.cfg, self.session()),
+            });
+        }
+        if !ok {
+            self.report(
+                "События окон недоступны. Оставлена полная частота кадров.",
+                true,
+                true,
+            );
+        }
+    }
     fn session(&self) -> &Settings {
         self.live.as_deref().unwrap_or(&self.cfg)
     }
@@ -548,6 +571,14 @@ impl App {
         Some(chosen)
     }
     fn change(&mut self, event: u32, h: HWND) {
+        if event == EVENT_SYSTEM_FOREGROUND
+            && self.cfg.eco_buffer
+            && self.mode.buffer
+            && !self.mode.record
+            && unsafe { GetForegroundWindow() } == h
+        {
+            self.refresh_economy();
+        }
         if !self.cfg.detect_games {
             return;
         }
@@ -1025,8 +1056,8 @@ impl App {
                 if i == 2 || i == 3 {
                     refresh_labels(p);
                 }
+                p.diagnostics = Default::default();
                 if i == 11 {
-                    p.diagnostics = Default::default();
                     p.diagnostics.refresh(&self.ctl.telemetry);
                 }
                 self.display_timer();
@@ -1251,6 +1282,7 @@ impl App {
                     16 => &mut c.organize,
                     17 => &mut c.compatible_nvenc,
                     18 => &mut c.tracks_only,
+                    19 => &mut c.eco_buffer,
                     11 => &mut c.detect_games,
                     12 => &mut c.idle_pause,
                     13 => &mut c.games.get_mut(p.game).ok_or("Выберите игру.")?.arm,

@@ -42,6 +42,7 @@ pub struct Writer {
     start: Option<u64>,
     cluster: u64,
     last_sync: u64,
+    last_video: u64,
     clip: bool,
     end: u64,
     cues: Vec<(u64, u64)>,
@@ -141,6 +142,7 @@ impl Writer {
             start: None,
             cluster: 0,
             last_sync: 0,
+            last_video: 0,
             clip: false,
             end: 0,
             cues: vec![(info, tracks)],
@@ -150,7 +152,30 @@ impl Writer {
     pub fn replay(&mut self) {
         self.clip = true;
     }
+    pub fn write_replay(&mut self, samples: Vec<Sample>, until: u64) -> io::Result<()> {
+        self.replay();
+        // Look only as far as the next video packet. Each intervening audio
+        // packet is visited once, without another queue or payload copy.
+        let mut iter = samples.into_iter();
+        while let Some(s) = iter.next() {
+            let duration = if s.track == 0 {
+                let next = iter
+                    .as_slice()
+                    .iter()
+                    .find(|p| p.track == 0)
+                    .map_or(until, |p| p.pts.min(until));
+                next.saturating_sub(s.pts)
+            } else {
+                0
+            };
+            self.timed(&s, duration)?;
+        }
+        Ok(())
+    }
     pub fn put(&mut self, s: &Sample) -> io::Result<()> {
+        self.timed(s, 0)
+    }
+    fn timed(&mut self, s: &Sample, duration: u64) -> io::Result<()> {
         let key = s.track == 0 && s.key;
         if self.start.is_none() {
             if !key {
@@ -188,12 +213,45 @@ impl Writer {
         h[5] = 0x81 + s.track as u8;
         h[6..8].copy_from_slice(&((ts as i64 - self.cluster as i64) as i16).to_be_bytes());
         h[8] = if key || s.track != 0 { 128 } else { 0 };
+        if s.track == 0 && duration > HZ.div_ceil(self.fps) {
+            // A SimpleBlock has no explicit duration. For held pictures use
+            // BlockGroup(BlockDuration, [ReferenceBlock], Block) instead.
+            let dt = ((t + duration) * 10000 + HZ / 2) / HZ - ts;
+            let dt = u32::try_from(dt).map_err(|_| io::Error::other("Слишком длинный кадр."))?;
+            let mut prefix = [0u8; 17];
+            let used = if key { 11 } else { 17 };
+            let size = (used - 5 + 9 + s.data.len()) as u32;
+            prefix[0] = 0xa0;
+            prefix[1..5].copy_from_slice(&(0x10000000 | size).to_be_bytes());
+            prefix[5..7].copy_from_slice(&[0x9b, 0x84]);
+            prefix[7..11].copy_from_slice(&dt.to_be_bytes());
+            if !key {
+                prefix[11..13].copy_from_slice(&[0xfb, 0x84]);
+                let reference = (self.last_video as i64 - ts as i64) as i32;
+                prefix[13..17].copy_from_slice(&reference.to_be_bytes());
+            }
+            h[0] = 0xa1;
+            h[8] = 0;
+            self.file.write_all(&prefix[..used])?;
+            self.offset += used as u64;
+        }
+        if s.track == 0 {
+            self.last_video = ts;
+        }
         self.file.write_all(&h)?;
         self.file.write_all(&s.data)?;
         self.offset += 9 + s.data.len() as u64;
-        self.end = self
-            .end
-            .max(t + if s.track == 0 { HZ / self.fps } else { 1024 });
+        self.end = self.end.max(
+            t + if s.track == 0 {
+                if duration > 0 {
+                    duration
+                } else {
+                    HZ / self.fps
+                }
+            } else {
+                1024
+            },
+        );
         Ok(())
     }
     pub fn finish(mut self) -> io::Result<PathBuf> {

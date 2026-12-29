@@ -19,10 +19,16 @@ impl Writer {
             mp4::Writer::create(path, f, header).map(Self::Mp4)
         }
     }
-    pub fn range(&mut self, end: u64, seconds: u32) {
+    pub fn replay(&mut self, samples: Vec<Sample>, end: u64, seconds: u32) -> io::Result<()> {
         match self {
-            Self::Mp4(w) => w.range(end, seconds),
-            Self::Mkv(w) => w.replay(),
+            Self::Mp4(w) => {
+                w.range(end, seconds);
+                for s in samples {
+                    w.put(&s)?;
+                }
+                Ok(())
+            }
+            Self::Mkv(w) => w.write_replay(samples, end),
         }
     }
     pub fn put(&mut self, p: &Sample) -> io::Result<()> {

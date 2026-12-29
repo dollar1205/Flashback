@@ -1,10 +1,11 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod audio;
 mod av1;
+mod cadence;
 mod clips;
 mod config;
 mod container;
@@ -18,6 +19,8 @@ mod library_ui;
 mod mkv;
 mod mp4;
 mod nv_status;
+#[cfg(windows)]
+mod nvml;
 mod pointer;
 #[cfg(windows)]
 mod probe;

@@ -37,6 +37,7 @@ unsafe extern "system" fn changed(
 #[derive(Default)]
 pub struct Hooks {
     hooks: Vec<HWINEVENTHOOK>,
+    focus_only: bool,
 }
 impl Hooks {
     pub fn set(&mut self, hwnd: HWND, on: bool) -> bool {
@@ -56,7 +57,11 @@ impl Hooks {
                         Some(changed),
                         0,
                         0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        if event == EVENT_SYSTEM_FOREGROUND {
+                            WINEVENT_OUTOFCONTEXT
+                        } else {
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+                        },
                     )
                 };
                 if hook.is_null() {
@@ -76,7 +81,36 @@ impl Hooks {
         }
         true
     }
+    // When profile detection is off, subscribe only for the lifetime of an
+    // economical replay. Do not query process names in this mode.
+    pub fn foreground(&mut self, hwnd: HWND, on: bool) -> bool {
+        if self.focus_only && !on {
+            self.clear();
+        }
+        if !on || !self.hooks.is_empty() {
+            return true;
+        }
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            return false;
+        }
+        WINDOW.store(hwnd as usize, Relaxed);
+        self.hooks.push(hook);
+        self.focus_only = true;
+        true
+    }
     fn clear(&mut self) {
+        self.focus_only = false;
         WINDOW.store(0, Relaxed);
         for hook in self.hooks.drain(..) {
             unsafe {
@@ -135,6 +169,52 @@ pub fn identity(h: HWND) -> Option<(String, u32)> {
         Some((full.rsplit('\\').next()?.to_owned(), pid))
     }
 }
+// Cover unprofiled fullscreen games too. A fullscreen video also gets
+// full cadence. The desktop itself must never trigger this override.
+pub fn protected_foreground(
+    h: HWND,
+    cfg: &crate::config::Settings,
+    session: &crate::config::Settings,
+) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        if h.is_null() || h == GetShellWindow() || h == GetDesktopWindow() || IsIconic(h) != 0 {
+            return false;
+        }
+        if session.game_window != 0 && h as usize == session.game_window {
+            return true;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(h, class.as_mut_ptr(), class.len() as i32);
+        if ["WorkerW", "Progman", "Shell_TrayWnd"]
+            .iter()
+            .any(|name| class[..n as usize].iter().copied().eq(name.encode_utf16()))
+        {
+            return false;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+        if !monitor.is_null()
+            && GetWindowRect(h, &mut rect) != 0
+            && GetMonitorInfoW(monitor, &mut info) != 0
+        {
+            let m = info.rcMonitor;
+            if rect.left <= m.left
+                && rect.top <= m.top
+                && rect.right >= m.right
+                && rect.bottom >= m.bottom
+            {
+                return true;
+            }
+        }
+        cfg.detect_games
+            && !cfg.games.is_empty()
+            && identity(h)
+                .is_some_and(|(exe, _)| cfg.games.iter().any(|p| p.exe.eq_ignore_ascii_case(&exe)))
+    }
+}
 pub fn choices(c: &crate::config::Settings) -> Vec<(String, String)> {
     let mut names: Vec<String> = c.games.iter().map(|p| p.exe.clone()).collect();
     for s in crate::system::sources() {
@@ -167,4 +247,32 @@ pub fn choices(c: &crate::config::Settings) -> Vec<(String, String)> {
             (n, t)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn desktop_does_not_trigger_game_protection() {
+        let cfg = crate::config::Settings::default();
+        unsafe {
+            assert!(!protected_foreground(GetDesktopWindow(), &cfg, &cfg));
+            assert!(!protected_foreground(GetShellWindow(), &cfg, &cfg));
+        }
+    }
+    #[test]
+    fn focus_subscription_is_idempotent() {
+        let mut hooks = Hooks::default();
+        let h = unsafe { GetDesktopWindow() };
+        for _ in 0..3 {
+            let ok = hooks.foreground(h, true);
+            if ok {
+                assert!(hooks.foreground(h, true));
+                assert_eq!(hooks.hooks.len(), 1);
+            }
+            assert!(hooks.foreground(h, false));
+            assert!(hooks.hooks.is_empty());
+            assert!(!hooks.focus_only);
+        }
+    }
 }

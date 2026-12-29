@@ -172,13 +172,14 @@ struct Index {
     key: bool,
 }
 struct Track {
+    tail: Option<u32>,
     rows: Vec<Index>,
     name: String,
 }
 impl Track {
     fn last_duration(&self, f: &Format, i: usize) -> u32 {
         if i == 0 {
-            HZ as u32 / f.fps
+            self.tail.unwrap_or(HZ as u32 / f.fps)
         } else {
             1024
         }
@@ -434,7 +435,11 @@ impl Writer {
         out.write_all(&b)?;
         let tracks = std::iter::once("Flashback".into())
             .chain(fmt.audio.iter().cloned())
-            .map(|name| Track { rows: vec![], name })
+            .map(|name| Track {
+                rows: vec![],
+                name,
+                tail: None,
+            })
             .collect();
         Ok(Self {
             out,
@@ -497,6 +502,16 @@ impl Writer {
             .clip
             .map(|(lo, hi)| (lo.saturating_sub(base), hi.saturating_sub(base)))
             .unwrap_or((0, u64::MAX));
+        // stts already measures each picture to its successor. At the end
+        // of a VFR clip, hold the last image to the hotkey / edit point.
+        if self.clip.is_some() {
+            if let Some(last) = self.tracks[0].rows.last() {
+                let tail = trim.1.saturating_sub(last.pts);
+                if tail > 0 && tail <= u32::MAX as u64 {
+                    self.tracks[0].tail = Some(tail as u32);
+                }
+            }
+        }
         let duration = self
             .tracks
             .iter()

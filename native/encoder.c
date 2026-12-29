@@ -30,6 +30,7 @@ typedef struct {
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     unsigned w,h,sw,sh,locked;
+    uint32_t pictures;
 } Engine;
 
 #define DROP(p) do { if(p) { IUnknown_Release((IUnknown*)(p)); (p)=NULL; } }while(0)
@@ -246,7 +247,7 @@ int fb_encode(Engine *e,uint64_t index,int force,uint8_t **data,uint32_t *len){
     NV_ENC_PIC_PARAMS p={0};p.version=NV_ENC_PIC_PARAMS_VER;
     p.inputBuffer=e->mapped;p.inputWidth=e->w;p.inputHeight=e->h;
     p.bufferFmt=map.mappedBufferFmt;p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;
-    p.outputBitstream=e->bitstream;p.inputTimeStamp=index;p.frameIdx=(uint32_t)index;
+    p.outputBitstream=e->bitstream;p.inputTimeStamp=index;p.frameIdx=e->pictures++;
     if(force)p.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     NV(nvEncEncodePicture(e->session,&p));
     NV_ENC_LOCK_BITSTREAM bs={0};bs.version=NV_ENC_LOCK_BITSTREAM_VER;bs.outputBitstream=e->bitstream;

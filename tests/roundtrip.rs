@@ -8,6 +8,103 @@ mod remux;
 mod ring;
 use ring::{Ring, Sample, HZ};
 use std::process::Command;
+// Five contiguous, decodable pictures on a sparse presentation clock. No
+// re-encoding or copying old compressed P frames into new time slots.
+fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &[Sample]) {
+    let end = 90_000;
+    let base = source[0].pts;
+    let dt = HZ / u64::from(f.fps);
+    let stamps = [0, 28_800, 28_800 + dt, 28_800 + dt * 2, 57_600];
+    let mut list = Vec::new();
+    for (s, pts) in source.iter().filter(|s| s.track == 0).zip(stamps) {
+        list.push(Sample { pts, ..s.clone() });
+    }
+    assert!(list[0].key && !list[4].key);
+    list.extend(
+        source
+            .iter()
+            .filter(|s| s.track != 0 && s.pts >= base && s.pts < base + end)
+            .map(|s| Sample {
+                pts: s.pts - base,
+                ..s.clone()
+            }),
+    );
+    list.sort_by_key(|s| (s.pts, s.track));
+    let mut m = mkv::Writer::create(&dir.join("hold.mkv"), f.clone(), config.clone()).unwrap();
+    m.write_replay(list.clone(), end).unwrap();
+    let mk = m.finish().unwrap();
+    let mut p = mp4::Writer::create(&dir.join("hold.mp4"), f.clone(), config).unwrap();
+    p.range(end, 30);
+    for s in &list {
+        p.put(s).unwrap();
+    }
+    p.finish().unwrap();
+    remux::export(&mk, &dir.join("hold-remux.mp4"), 0, Some(end)).unwrap();
+    remux::export(
+        &dir.join("hold.mp4"),
+        &dir.join("cut-hold.mp4"),
+        HZ / 8,
+        Some(end - HZ / 4),
+    )
+    .unwrap();
+    assert_eq!(
+        remux::duration(&dir.join("cut-hold.mp4")).unwrap(),
+        end - HZ / 8 - HZ / 4
+    );
+    for path in ["hold.mp4", "hold.mkv", "hold-remux.mp4"] {
+        let duration = remux::duration(&dir.join(path)).unwrap();
+        assert!(
+            duration.abs_diff(end) <= 1028,
+            "{path}: {duration} != {end}"
+        );
+        let result = Command::new("ffprobe")
+            .current_dir(dir)
+            .args([
+                "-v",
+                "error",
+                "-show_packets",
+                "-show_entries",
+                "packet=stream_index,pts_time,duration_time",
+                "-of",
+                "json",
+                path,
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let meta: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let packets = meta["packets"].as_array().unwrap();
+        let mut video = 0;
+        let mut ends = vec![0.0; 1 + f.audio.len()];
+        for p in packets {
+            let i = p["stream_index"].as_u64().unwrap() as usize;
+            let number = |field: &str| p[field].as_str().unwrap_or("0").parse::<f64>().unwrap();
+            let start = number("pts_time");
+            if i == 0 {
+                assert!(
+                    (start - stamps[video] as f64 / HZ as f64).abs() < 0.001,
+                    "{path} {p}"
+                );
+                video += 1;
+            }
+            ends[i] = start + number("duration_time");
+        }
+        assert_eq!(video, 5);
+        for (i, t) in ends.iter().enumerate() {
+            assert!(
+                (t - end as f64 / HZ as f64).abs() < if i == 0 { 0.001 } else { 0.025 },
+                "{path}: {ends:?}"
+            );
+        }
+        assert!(Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-v", "error", "-xerror", "-i", path, "-map", "0", "-f", "null", "-"])
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
 fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
     let dir = std::env::temp_dir().join(format!(
         "flashback-test-{}-{codec}-{span}",
@@ -145,6 +242,9 @@ fn run(codec: &str, seconds: u64, fps: u64, span: u32) {
     }
     writer.unwrap().finish().unwrap();
     let saved = buffer.snapshot();
+    if span == 2 {
+        quiet_ends(&dir, &f, params.config(hevc).unwrap(), &saved);
+    }
     let mut mat = mkv::Writer::create(
         &dir.join("record.mkv"),
         f.clone(),
@@ -387,6 +487,7 @@ fn av1_containers() {
         audio: vec![],
         kbps: 192,
     };
+    quiet_ends(&dir, &f, av.config().unwrap(), &frames);
     let mut w = mkv::Writer::create(&dir.join("a.mkv"), f, av.config().unwrap()).unwrap();
     for p in frames {
         w.put(&p).unwrap();
