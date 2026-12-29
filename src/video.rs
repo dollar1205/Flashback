@@ -1,0 +1,439 @@
+#[path = "desktop.rs"]
+mod desktop;
+use crate::{
+    config::Settings,
+    mp4::Params,
+    ring::Sample,
+    system::{resolve, Target},
+};
+use desktop::{Desktop, Monitor};
+use std::{
+    ffi::c_void,
+    ptr::null_mut,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use windows::{
+    core::{factory, IInspectable, Interface},
+    Foundation::{EventRegistrationToken, TypedEventHandler},
+    Graphics::{
+        Capture::*,
+        DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
+    },
+    Win32::{
+        Foundation::*,
+        Graphics::{Direct3D::*, Direct3D11::*, Dxgi::*, Gdi::HMONITOR},
+        System::WinRT::{Direct3D11::*, Graphics::Capture::*},
+    },
+};
+type Res<T> = Result<T, String>;
+fn allowed(id: u32, requested: u32) -> bool {
+    matches!(id, 0x10de | 0x1002 | 0x8086) && (requested == 0 || id == requested)
+}
+// Check driver files without loading vendors just to populate the list.
+// Capability of the requested codec is confirmed by the chosen encoder on start.
+fn driver(vendor: u32) -> bool {
+    let mut buf = [0u16; 512];
+    let len = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), 512)
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return true;
+    }
+    let system = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    match vendor {
+        0x10de => system.join("nvEncodeAPI64.dll").is_file(),
+        0x1002 => system.join("amfrt64.dll").is_file(),
+        0x8086 => ["libvpl.dll", "vpl.dll"].iter().any(|name| {
+            system.join(name).is_file()
+                || std::env::current_exe().is_ok_and(|p| p.with_file_name(name).is_file())
+        }),
+        _ => false,
+    }
+}
+pub fn adapters() -> Vec<(String, String)> {
+    let mut v = vec![("0".into(), "Авто   ·   GPU монитора или окна".into())];
+    unsafe {
+        if let Ok(dx) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            for i in 0..16 {
+                let Ok(a) = dx.EnumAdapters1(i) else { break };
+                let Ok(d) = a.GetDesc1() else { continue };
+                if allowed(d.VendorId, 0) && driver(d.VendorId) {
+                    let id = d.VendorId.to_string();
+                    if !v.iter().any(|(k, _)| k == &id) {
+                        v.push((
+                            id,
+                            format!(
+                                "{}   ·   {}",
+                                crate::config::gpu(d.VendorId),
+                                crate::system::string(&d.Description)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+fn err(e: windows::core::Error) -> String {
+    format!("Windows Graphics Capture · {e}")
+}
+const PIXEL: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+extern "C" {
+    fn fb_init(
+        out: *mut *mut c_void,
+        dev: *mut c_void,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bits: u32,
+        preset: u32,
+        gop: u32,
+        hevc: i32,
+        vendor: u32,
+        status: *mut crate::nv_status::Status,
+    ) -> i32;
+    fn fb_close(ctx: *mut c_void);
+    fn fb_copy(
+        ctx: *mut c_void,
+        source: *mut c_void,
+        x: i32,
+        y: i32,
+        draw: i32,
+        rotation: i32,
+    ) -> i32;
+    fn fb_pointer(ctx: *mut c_void, w: u32, h: u32, masked: u32, pixels: *const u8) -> i32;
+    fn fb_encode(ctx: *mut c_void, idx: u64, force: i32, out: *mut *mut u8, len: *mut u32) -> i32;
+    fn fb_release(ctx: *mut c_void) -> i32;
+}
+struct Encoder(*mut c_void);
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { fb_close(self.0) }
+    }
+}
+fn check(code: i32, where_: &str) -> Res<()> {
+    if code == 0 {
+        Ok(())
+    } else if code == -200 {
+        Err("Для Quick Sync нужен диспетчер Intel oneVPL 2.x (libvpl.dll).".into())
+    } else if code == -100 {
+        Err("Не найден AMD AMF. Проверьте драйвер Radeon.".into())
+    } else if matches!(code, -2 | -3 | 15) {
+        Err(format!(
+            "Драйвер NVIDIA не поддерживает NVENC API 12.1. Обновите его. Код {code}."
+        ))
+    } else {
+        Err(format!(
+            "GPU · {where_} · код {code} (0x{code:08X}). Проверьте разрешение и драйвер."
+        ))
+    }
+}
+struct Graphics {
+    item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
+    token: EventRegistrationToken,
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    device: IDirect3DDevice,
+    size: SizeInt32,
+}
+impl Drop for Graphics {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+impl Graphics {
+    fn start(target: Target, d: &ID3D11Device, cursor: bool) -> Res<Self> {
+        unsafe {
+            if !GraphicsCaptureSession::IsSupported().map_err(err)? {
+                return Err("Windows не разрешает захват.".into());
+            }
+            let fac: IGraphicsCaptureItemInterop =
+                factory::<GraphicsCaptureItem, _>().map_err(err)?;
+            let item: GraphicsCaptureItem = match target {
+                Target::Monitor(m) => fac.CreateForMonitor(HMONITOR(m)),
+                Target::Window(h) => fac.CreateForWindow(HWND(h)),
+            }
+            .map_err(err)?;
+            let size = item.Size().map_err(err)?;
+            if size.Width <= 1 || size.Height <= 1 {
+                return Err("Разверните окно для захвата.".into());
+            }
+            let device: IDirect3DDevice =
+                CreateDirect3D11DeviceFromDXGIDevice(&d.cast::<IDXGIDevice>().map_err(err)?)
+                    .and_then(|d| d.cast())
+                    .map_err(err)?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIXEL, 2, size)
+                .map_err(err)?;
+            let session = pool.CreateCaptureSession(&item).map_err(err)?;
+            session.SetIsCursorCaptureEnabled(cursor).map_err(err)?;
+            let closed = Arc::new(AtomicBool::new(false));
+            let flag = closed.clone();
+            let token = item
+                .Closed(
+                    &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                        flag.store(true, Ordering::Release);
+                        Ok(())
+                    }),
+                )
+                .map_err(err)?;
+            let camera = Self {
+                item,
+                closed,
+                token,
+                session,
+                pool,
+                device,
+                size,
+            };
+            camera.session.StartCapture().map_err(err)?;
+            Ok(camera)
+        }
+    }
+    fn grab(&mut self, encoder: &Encoder) -> Res<bool> {
+        unsafe {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("Источник захвата закрыт.".into());
+            }
+            let mut newest = None;
+            for _ in 0..2 {
+                match self.pool.TryGetNextFrame() {
+                    Ok(frame) => {
+                        if let Some(old) = newest.replace(frame) {
+                            let _ = old.Close();
+                        }
+                    }
+                    Err(e) if e.code().0 == 0 || e.code() == E_POINTER => break,
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            if let Some(frame) = newest {
+                let size = frame.ContentSize().map_err(err)?;
+                if size != self.size {
+                    frame.Close().map_err(err)?;
+                    if size.Width > 1 && size.Height > 1 {
+                        self.pool
+                            .Recreate(&self.device, PIXEL, 2, size)
+                            .map_err(err)?;
+                        self.size = size;
+                    }
+                } else {
+                    let access: IDirect3DDxgiInterfaceAccess =
+                        frame.Surface().and_then(|x| x.cast()).map_err(err)?;
+                    let tex: ID3D11Texture2D = access.GetInterface().map_err(err)?;
+                    check(
+                        fb_copy(encoder.0, tex.as_raw(), 0, 0, 0, 1),
+                        "масштабирование",
+                    )?;
+                    drop(tex);
+                    drop(access);
+                    frame.Close().map_err(err)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+enum Input {
+    Duplication(Desktop),
+    Wgc(Graphics),
+}
+pub struct Camera {
+    input: Input,
+    encoder: Encoder,
+    headers: Params,
+    hevc: bool,
+    av1: Option<crate::av1::Av1>,
+    got: bool,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl Camera {
+    pub fn start(cfg: &Settings) -> Res<Self> {
+        unsafe {
+            let target = if cfg.game_window != 0 {
+                let h = cfg.game_window as windows_sys::Win32::Foundation::HWND;
+                if !crate::games::identity(h).is_some_and(|(n, pid)| {
+                    pid == cfg.game_pid
+                        && (cfg.use_duplication()
+                            || cfg.source.eq_ignore_ascii_case(&format!("win:{n}|{n}")))
+                }) {
+                    return Err("Игровое окно закрылось.".into());
+                }
+                if cfg.use_duplication() {
+                    resolve(&cfg.source)?
+                } else {
+                    Target::Window(h)
+                }
+            } else {
+                resolve(&cfg.source)?
+            };
+            let dx: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
+            let (adapter, monitor) = match &target {
+                Target::Monitor(handle) if cfg.use_duplication() => {
+                    let (adapter, m) = Monitor::find(&dx, HMONITOR(*handle), cfg.encoder)?;
+                    (adapter, Some(m))
+                }
+                _ => {
+                    let a = (0..16)
+                        .filter_map(|i| dx.EnumAdapters1(i).ok())
+                        .filter(|a| {
+                            a.GetDesc1().is_ok_and(|d| {
+                                allowed(d.VendorId, cfg.encoder)
+                                    && (cfg.encoder != 0 || driver(d.VendorId))
+                            })
+                        })
+                        .min_by_key(|a| {
+                            a.GetDesc1().map_or(3, |d| match d.VendorId {
+                                0x10de => 0,
+                                0x1002 => 1,
+                                _ => 2,
+                            })
+                        })
+                        .ok_or("Не найден подходящий GPU с аппаратным кодированием.")?;
+                    let adapter: IDXGIAdapter = a.cast().map_err(err)?;
+
+                    (adapter, None)
+                }
+            };
+            let desc = adapter.GetDesc().map_err(err)?;
+            let vendor = desc.VendorId;
+            let mut d = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                if vendor == 0x10de {
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                } else {
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                },
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d),
+                None,
+                None,
+            )
+            .map_err(err)?;
+            let d = d.ok_or("Не удалось создать устройство Direct3D 11")?;
+            let mt: ID3D11Multithread = d
+                .GetImmediateContext()
+                .and_then(|ctx| ctx.cast())
+                .or_else(|_| d.cast())
+                .map_err(err)?;
+            let _ = mt.SetMultithreadProtected(true);
+
+            let (input, size) = if let Some(monitor) = monitor {
+                let size = monitor.size;
+                (
+                    Input::Duplication(Desktop::start(monitor, d.clone(), cfg.cursor)?),
+                    size,
+                )
+            } else {
+                let wgc = Graphics::start(target, &d, cfg.cursor)?;
+                let size = wgc.size;
+                (Input::Wgc(wgc), size)
+            };
+            if size.Width <= 1 || size.Height <= 1 {
+                return Err("Источник не выдаёт кадры.".into());
+            }
+            let (w, h) = if cfg.width == 0 {
+                (size.Width as u32 & !1, size.Height as u32 & !1)
+            } else {
+                (cfg.width, cfg.height)
+            };
+            if w > 4096 || h > 4096 {
+                return Err("Выберите размер до 4096 × 4096.".into());
+            }
+            let mut encoder = Encoder(null_mut());
+            let mut status = crate::nv_status::Status::default();
+            let rc = fb_init(
+                &mut encoder.0,
+                d.as_raw(),
+                w,
+                h,
+                cfg.fps,
+                cfg.kbps * 1000,
+                cfg.preset,
+                cfg.gop,
+                if cfg.av1 { 2 } else { cfg.hevc as i32 },
+                vendor,
+                &mut status,
+            );
+            if rc != 0 && vendor == 0x10de && status.step != 0 {
+                return Err(status.error(
+                    cfg,
+                    rc,
+                    &crate::system::string(&desc.Description),
+                    (w, h),
+                ));
+            }
+            check(rc, "запуск")?;
+
+            Ok(Self {
+                input,
+                encoder,
+                headers: Params::default(),
+                hevc: cfg.hevc,
+                av1: cfg.av1.then(crate::av1::Av1::default),
+                got: false,
+                w: w as u16,
+                h: h as u16,
+            })
+        }
+    }
+    pub fn grab(&mut self) -> Res<bool> {
+        let updated = match &mut self.input {
+            Input::Duplication(desktop) => desktop.grab(&self.encoder)?,
+            Input::Wgc(graphics) => graphics.grab(&self.encoder)?,
+        };
+        self.got |= updated;
+        Ok(self.got)
+    }
+    pub fn codec_config(&self) -> Res<Vec<u8>> {
+        if let Some(av1) = &self.av1 {
+            return av1.config().map_err(|e| e.to_string());
+        }
+        self.headers.config(self.hevc).map_err(|e| e.to_string())
+    }
+    pub fn encode(&mut self, idx: u64, pts: u64, force: bool) -> Res<Sample> {
+        unsafe {
+            let mut p = null_mut();
+            let mut len = 0;
+            check(
+                fb_encode(self.encoder.0, idx, force as i32, &mut p, &mut len),
+                "кодирование",
+            )?;
+            if p.is_null() || len == 0 {
+                return Err("Кодировщик не выдал видеопоток.".into());
+            }
+            let buf = std::slice::from_raw_parts(p, len as usize);
+            let decoded = if let Some(av1) = &mut self.av1 {
+                av1.decode(buf)
+            } else {
+                self.headers.decode(buf, self.hevc)
+            };
+            check(fb_release(self.encoder.0), "освобождение кадра")?;
+            let (key, bytes) = decoded.map_err(|e| e.to_string())?;
+            if force && !key {
+                return Err("Не удалось получить ключевой кадр.".into());
+            }
+            Ok(Sample {
+                pts,
+                track: 0,
+                key,
+                data: bytes.into(),
+            })
+        }
+    }
+}

@@ -1,0 +1,101 @@
+   Compiling flashback v0.2.0 (.)
+    Finished `dev` profile [unoptimized] target(s) in 7.74s
+   Compiling flashback v0.2.0 (.)
+    Finished `test` profile [unoptimized] target(s) in 1.19s
+     Running unittests src/main.rs (target/debug/deps/flashback-8cfdd2f8e930dc24)
+
+running 29 tests
+test config::tests::hotkeys ... ok
+test config::tests::no_double_audio ... ok
+test config::tests::config_roundtrip ... ok
+test config::game_tests::profile_and_idle ... ok
+test config::tests::upgrade_keeps_device_and_volume ... ok
+test config::tests::upgrade_defaults_to_dxgi_only_for_monitors ... ok
+test pointer::tests::invalid_cursor_is_ignored ... ok
+test mp4::tests::header_and_key ... ok
+test mp4::tests::split ... ok
+test pointer::tests::color_rows_skip_pitch_padding ... ok
+test pointer::tests::mono_pixels_have_correct_and_xor_masks ... ok
+test ring::tests::duration_and_refs ... ok
+test ring::tests::cap_and_recovery ... ok
+test view::tests::dialog_selection ... ok
+test clips::tests::files_and_paging ... ok
+test update::tests::rejects_untrusted_and_old ... ok
+test ring::tests::delayed_audio ... ok
+test update::tests::recover_after_failed_start ... ok
+test update::tests::rejects_missing_or_malformed_digest ... ok
+test voice::tests::bypass_is_original_stereo_and_level ... ok
+test voice::tests::disabled_filters_release_state ... ok
+test voice::tests::wrapped_pcm_and_short_source ... ok
+test voice::tests::live_reconfiguration_does_not_carry_old_voice_into_silence ... ok
+30 Hz -17.14 dB
+test voice::tests::mixer_matches_preview_across_frame_sizes_and_preserves_apps ... ok
+380 Hz -3.47 dB
+test voice::tests::gate_and_compressor ... ok
+3200 Hz 1.95 dB
+test voice::tests::tone_and_bass_cut ... ok
+1s noise, default preset -10.26 dB in 29.682091ms
+strong -15.79 dB
+test voice::tests::reduces_stationary_noise_and_flushes_end ... ok
+test view::tests::pages ... ok
+strong mode 6.28s voice, processing 160.501112ms, RMS change -1.19 dB, peak correlation lag -16 samples
+speech with fan, default preset: before speech -13.98 dB, after -12.50 dB, spoken interval -1.24 dB
+test voice::tests::speech_latency ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.05s
+
+     Running tests/roundtrip.rs (target/debug/deps/roundtrip-a4724803b8de8ac0)
+
+running 10 tests
+test mp4::tests::header_and_key ... ok
+test mp4::tests::split ... ok
+test ring::tests::cap_and_recovery ... ok
+test ring::tests::delayed_audio ... ok
+test ring::tests::duration_and_refs ... ok
+test day_of_packet_timestamps ... ok
+h264 full.mp4 5.013333s
+h264 clip.mp4 2s
+test avc ... ok
+hevc full.mp4 5.013333s
+hevc clip.mp4 2s
+test hevc ... ok
+test av1_containers ... ok
+h264 full.mp4 37.013332s
+h264 clip.mp4 30s
+test replay_30s_60fps ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.61s
+
+   Compiling flashback v0.2.0 (.)
+    Finished `test` profile [unoptimized] target(s) in 2.06s
+  Executable unittests src/main.rs (target/x86_64-pc-windows-gnu/debug/deps/flashback-966de66d16ddfeb8.exe)
+  Executable tests/roundtrip.rs (target/x86_64-pc-windows-gnu/debug/deps/roundtrip-3ad3c0de2b2490f4.exe)
+   Compiling flashback v0.2.0 (.)
+    Finished `release` profile [optimized] target(s) in 18.57s
+target/x86_64-pc-windows-gnu/release/flashback.exe: PE32+ executable for MS Windows 5.02 (GUI), x86-64 (stripped to external PDB), 10 sections
+Subsystem		00000002	(Windows GUI)
+	DLL Name: api-ms-win-core-winrt-l1-1-0.dll
+	DLL Name: bcrypt.dll
+	DLL Name: d3d11.dll
+	DLL Name: dwmapi.dll
+	DLL Name: dxgi.dll
+	DLL Name: gdi32.dll
+	DLL Name: kernel32.dll
+	DLL Name: mfplat.dll
+	DLL Name: mmdevapi.dll
+	DLL Name: ntdll.dll
+	DLL Name: ole32.dll
+	DLL Name: oleaut32.dll
+	DLL Name: propsys.dll
+	DLL Name: shell32.dll
+	DLL Name: user32.dll
+	DLL Name: winmm.dll
+	DLL Name: kernel32.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: bcryptprimitives.dll
+	DLL Name: D3DCOMPILER_47.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+0f8     Entry: ID: 0x000018, Value: 0x80000328
+028   Entry: ID: 0x000018, Value: 0x800003e0
+8e7d1c6ed6dcec47e5bb09cdd732db0d503fcd54bc40c88c89ac37f77751ce60  target/x86_64-pc-windows-gnu/release/flashback.exe
