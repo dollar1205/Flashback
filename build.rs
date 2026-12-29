@@ -4,6 +4,7 @@ fn main() {
     }
     for f in [
         "native/encoder.c",
+        "native/motion.h",
         "native/nv_start.h",
         "native/hardware.c",
         "native/player.c",

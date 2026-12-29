@@ -109,6 +109,7 @@ extern "C" {
     ) -> i32;
     fn fb_pointer(ctx: *mut c_void, w: u32, h: u32, masked: u32, pixels: *const u8) -> i32;
     fn fb_encode(ctx: *mut c_void, idx: u64, force: i32, out: *mut *mut u8, len: *mut u32) -> i32;
+    fn fb_motion(ctx: *mut c_void, fresh: i32, enabled: i32) -> i32;
     fn fb_release(ctx: *mut c_void) -> i32;
 }
 struct Encoder(*mut c_void);
@@ -470,6 +471,9 @@ impl Camera {
         };
         Ok(updated)
     }
+    pub fn motion(&mut self, fresh: bool, enabled: bool) -> i32 {
+        unsafe { fb_motion(self.encoder.0, fresh as i32, enabled as i32) }
+    }
     pub fn codec_config(&self) -> Res<Vec<u8>> {
         if let Some(av1) = &self.av1 {
             return av1.config().map_err(|e| e.to_string());
@@ -504,6 +508,33 @@ impl Camera {
                 key,
                 data: bytes,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn warp_gpu_motion() {
+        extern "C" {
+            fn fb_motion_test(device: *mut c_void) -> i32;
+        }
+        unsafe {
+            let mut dev = None;
+            D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(fb_motion_test(dev.unwrap().as_raw()), 1);
         }
     }
 }

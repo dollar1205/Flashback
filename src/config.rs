@@ -32,6 +32,7 @@ pub struct Settings {
     pub extra_seconds: [u32; 2],
     pub organize: bool,
     pub eco_buffer: bool,
+    pub adaptive: crate::cadence::Adaptive,
     pub tracks_only: bool,
     pub compatible_nvenc: bool,
     #[serde(skip)]
@@ -161,6 +162,7 @@ impl Default for Settings {
             extra_seconds: [15, 60],
             organize: false,
             eco_buffer: true,
+            adaptive: Default::default(),
             tracks_only: false,
             compatible_nvenc: true,
             game_exe: String::new(),
@@ -233,6 +235,9 @@ impl Settings {
             / 8000.0
     }
     pub fn validate(&self) -> Result<(), String> {
+        if !self.adaptive.valid() {
+            return Err("Адаптация: 1–120 FPS, малое ≤ среднее, порог 1–30%.".into());
+        }
         if !(1..=240).contains(&self.idle_minutes) || self.games.len() > 96 {
             return Err("Простой от 1 до 240 минут. До 96 профилей.".into());
         }

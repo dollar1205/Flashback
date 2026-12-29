@@ -28,7 +28,11 @@ pub const UPDATE: u32 = 0x8000 + 22;
 pub use crate::config::Mode;
 pub enum Cmd {
     Replay,
-    Economy { enabled: bool, game: bool },
+    Economy {
+        enabled: bool,
+        game: bool,
+        adaptive: crate::cadence::Adaptive,
+    },
     Record,
     Clip(Option<u32>),
     Mute,
@@ -438,6 +442,9 @@ fn capture(
     let fps = cfg.fps as u64;
     let mut rate = Cadence::new(fps, cfg.gop);
     let mut enabled = cfg.eco_buffer;
+    let mut adaptive = cfg.adaptive;
+    let mut motion = crate::cadence::Motion::default();
+    let mut analyzing = false;
     let mut game = cfg.game_window != 0;
     let mut force = true;
     let mut encoded = 0u64;
@@ -457,9 +464,11 @@ fn capture(
                     Cmd::Economy {
                         enabled: on,
                         game: focus,
+                        adaptive: settings,
                     } => {
                         enabled = on;
                         game = focus;
+                        adaptive = settings;
                     }
                     Cmd::Replay => {
                         mode.buffer = !mode.buffer;
@@ -528,7 +537,19 @@ fn capture(
                 now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
             }
             let frame = arrival.max(elapsed * fps / 1_000_000_000);
-            let submit = rate.decide(arrival, frame, fresh, force, eco);
+            let analyzing_now = eco && adaptive.gpu;
+            if analyzing && !analyzing_now {
+                cam.motion(false, false);
+                motion = Default::default();
+            }
+            analyzing = analyzing_now;
+            let deliver = if analyzing {
+                let score = cam.motion(fresh, true);
+                motion.select(fresh, score, frame, fps, adaptive)
+            } else {
+                fresh
+            };
+            let submit = rate.decide(arrival, frame, deliver, force, eco);
             let watching = pipe.telemetry.watching.load(Relaxed);
             if submit != Submit::Hold {
                 let pts = frame * HZ / fps;
@@ -557,6 +578,9 @@ fn capture(
                 }
                 sink.emit(v)?;
                 encoded += 1;
+                if analyzing {
+                    motion.submitted(frame);
+                }
                 if encoded == 1 {
                     pipe.send(Notice::State(mode));
                     if cam.compatible {
@@ -598,6 +622,7 @@ fn capture(
                     r.missed = rate.missed;
                     r.held = rate.held;
                     r.eco = eco;
+                    r.motion = if analyzing { motion.percent } else { None };
                     r.repeated = repeated;
                     r.elapsed = epoch.elapsed().as_millis() as u64;
                     r.vram = vram;
@@ -621,6 +646,7 @@ fn capture(
         r.held = rate.held;
         r.nvidia = None;
         r.eco = false;
+        r.motion = None;
         r.repeated = repeated;
         r.elapsed = epoch.elapsed().as_millis() as u64;
         r.history_ms = 0;

@@ -142,7 +142,7 @@ jobs:
       - name: Test timing, foreground events and the NVENC meter on Windows
         shell: bash
         run: |
-          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy
+          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy video::motion_tests::
       - name: Check public attestation with the native Windows verifier
         working-directory: dist
         run: python ../tools/check-release.py

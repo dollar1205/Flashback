@@ -9,6 +9,10 @@
 #include <d3dcompiler.h>
 #include "nv_start.h"
 
+#define DROP(p) do { if(p) { IUnknown_Release((IUnknown*)(p)); (p)=NULL; } }while(0)
+#define HR(call) do { HRESULT result_=(call); if(FAILED(result_))return (int)result_; }while(0)
+#include "motion.h"
+
 typedef struct Hardware Hardware;
 int hw_open(Hardware**,ID3D11Device*,ID3D11Texture2D*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned);
 void hw_close(Hardware*);
@@ -31,10 +35,10 @@ typedef struct {
     ID3D11PixelShader *ps;
     unsigned w,h,sw,sh,locked;
     uint32_t pictures;
+    Motion motion;
+    int motion_failed;
 } Engine;
 
-#define DROP(p) do { if(p) { IUnknown_Release((IUnknown*)(p)); (p)=NULL; } }while(0)
-#define HR(call) do { HRESULT result_=(call); if(FAILED(result_))return (int)result_; }while(0)
 #define NV(call) do { NVENCSTATUS status_=e->fn.call; if(status_!=NV_ENC_SUCCESS)return (int)status_; }while(0)
 void fb_close(Engine *e){
     if(!e)return;
@@ -48,6 +52,7 @@ void fb_close(Engine *e){
     }
     if(e->library)FreeLibrary(e->library);
     if(e->ctx)ID3D11DeviceContext_ClearState(e->ctx);
+    motion_close(&e->motion);
     DROP(e->cursor);DROP(e->view);DROP(e->srv);DROP(e->rtv);DROP(e->target);DROP(e->stage);DROP(e->sampler);DROP(e->ps);DROP(e->vs);
     DROP(e->ctx);DROP(e->dev);
     free(e);
@@ -239,6 +244,39 @@ int fb_copy(Engine *e,ID3D11Texture2D *src,int x,int y,int show,int rotation){
     ID3D11DeviceContext_PSSetShaderResources(c,0,2,empty);
     ID3D11DeviceContext_OMSetRenderTargets(c,0,NULL,NULL);
     return 0;
+}
+int fb_motion(Engine *e,int fresh,int enabled){
+    if(!enabled){motion_close(&e->motion);e->motion_failed=0;return -2;}
+    if(e->motion_failed)return -1;
+    if(!e->motion.shader){
+        if(!fresh)return -2;
+        if(motion_init(&e->motion,e->dev,e->target)){
+            motion_close(&e->motion);e->motion_failed=1;return -1;
+        }
+    }
+    int r=motion_tick(&e->motion,e->ctx,fresh,0);
+    if(r==-3){motion_close(&e->motion);e->motion_failed=1;return -1;}
+    return r;
+}
+// Native WARP test uses the same compute and readback path.
+int fb_motion_test(ID3D11Device *d){
+    ID3D11DeviceContext *c=NULL;ID3D11Device_GetImmediateContext(d,&c);
+    Motion m={0};ID3D11Texture2D *t=NULL;ID3D11RenderTargetView *v=NULL;
+    D3D11_TEXTURE2D_DESC desc={0};desc.Width=320;desc.Height=192;desc.MipLevels=desc.ArraySize=1;
+    desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+    int ok=0;
+    if(FAILED(ID3D11Device_CreateTexture2D(d,&desc,NULL,&t)))goto done;
+    if(FAILED(ID3D11Device_CreateRenderTargetView(d,(ID3D11Resource*)t,NULL,&v)))goto done;
+    if(motion_init(&m,d,t))goto done;
+    float black[4]={0,0,0,1},white[4]={1,1,1,1};
+    ID3D11DeviceContext_ClearRenderTargetView(c,v,black);
+    motion_tick(&m,c,1,1);motion_tick(&m,c,0,1);
+    motion_tick(&m,c,1,1);if(motion_tick(&m,c,0,1)!=0)goto done;
+    ID3D11DeviceContext_ClearRenderTargetView(c,v,white);
+    motion_tick(&m,c,1,1);if(motion_tick(&m,c,0,1)!=15360)goto done;
+    ok=1;
+done:
+    motion_close(&m);DROP(v);DROP(t);DROP(c);return ok;
 }
 int fb_encode(Engine *e,uint64_t index,int force,uint8_t **data,uint32_t *len){
     if(e->hw)return hw_encode(e->hw,index,force,data,len);

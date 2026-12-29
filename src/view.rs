@@ -55,6 +55,7 @@ pub enum Field {
     Aac,
     Key(usize),
     QuickLength(usize),
+    Adaptive(u8),
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -278,6 +279,13 @@ impl Panel {
                 c.height = y.parse().map_err(|_| "Высота")?
             }
             Fps => c.fps = num()?,
+            Adaptive(i) => {
+                *match i {
+                    0 => &mut c.adaptive.low,
+                    1 => &mut c.adaptive.medium,
+                    _ => &mut c.adaptive.threshold,
+                } = num()?
+            }
             Rate => c.kbps = num()?,
             Container => c.mkv = text == "mkv",
             Encoder => c.encoder = num()?,
@@ -383,6 +391,14 @@ impl Panel {
             ),
             Source => ("Экран или окно", c.source.clone()),
             Size => ("Размер видео", format!("{}x{}", c.width, c.height)),
+            Adaptive(i) => match i {
+                0 => ("Малые изменения, 1–120 FPS", c.adaptive.low.to_string()),
+                1 => (
+                    "Средние изменения, 1–120 FPS",
+                    c.adaptive.medium.to_string(),
+                ),
+                _ => ("Порог полного FPS, 1–30%", c.adaptive.threshold.to_string()),
+            },
             Fps => ("Частота кадров, 10–120 FPS", c.fps.to_string()),
             Rate => ("Битрейт, 1000–100000 кбит/с", c.kbps.to_string()),
             Container => (
@@ -832,7 +848,7 @@ impl Canvas<'_> {
         .enumerate()
         {
             let hot = self.hit(Action::Page(i), x, 62, w, 44);
-            let on = i == 5 && matches!(self.ui.page, 7 | 8 | 11)
+            let on = i == 5 && matches!(self.ui.page, 7 | 8 | 11 | 12)
                 || i == self.ui.page
                 || i == 3 && self.ui.page == 6;
             if hot && !on {
@@ -2066,9 +2082,74 @@ impl Canvas<'_> {
                 self.rect(45, y + 34, 653, 1, 0, EDGE);
             }
         }
-        self.button(Action::Page(7), 26, 427, 218, 42, "Игры и простой", 0);
-        self.button(Action::Page(8), 256, 427, 220, 42, "Обновления", 0);
-        self.button(Action::Page(11), 488, 427, 230, 42, "Диагностика", 3);
+        self.button(Action::Page(7), 26, 427, 164, 42, "Игры и простой", 0);
+        self.button(Action::Page(12), 202, 427, 164, 42, "Адаптация", 0);
+        self.button(Action::Page(8), 378, 427, 164, 42, "Обновления", 0);
+        self.button(Action::Page(11), 554, 427, 164, 42, "Диагностика", 3);
+    }
+    fn adaptive_page(&mut self, c: &Settings) {
+        self.txt(26, 137, 495, 17, true, TXT, "Адаптивная частота");
+        self.button(Action::Page(5), 548, 119, 170, 35, "К настройкам", 0);
+        self.toggle(19, 26, 183, 692, "Экономия буфера вне игр", c.eco_buffer);
+        self.toggle(
+            20,
+            26,
+            227,
+            692,
+            "Сравнивать изображение на GPU",
+            c.adaptive.gpu,
+        );
+        self.field(
+            Field::Adaptive(0),
+            26,
+            284,
+            218,
+            "Малые изменения",
+            &format!("{} FPS", c.adaptive.low),
+        );
+        self.field(
+            Field::Adaptive(1),
+            263,
+            284,
+            218,
+            "Средние изменения",
+            &format!("{} FPS", c.adaptive.medium),
+        );
+        self.field(
+            Field::Adaptive(2),
+            500,
+            284,
+            218,
+            "Порог полного FPS",
+            &format!("{} %", c.adaptive.threshold),
+        );
+        self.txt(
+            26,
+            378,
+            690,
+            13,
+            false,
+            MUTED,
+            "Покой: ключевые кадры. Активное движение: частота из раздела «Видео».",
+        );
+        self.txt(
+            26,
+            407,
+            690,
+            13,
+            false,
+            MUTED,
+            "Малые детали проверяются по сетке GPU. Возможна потеря отдельных коротких изменений.",
+        );
+        self.txt(
+            26,
+            436,
+            690,
+            13,
+            false,
+            MUTED,
+            "В играх и при записи на диск ограничения адаптации не действуют.",
+        );
     }
     fn diagnostic_page(&mut self, m: Mode, bytes: usize) {
         let display = &self.ui.diagnostics;
@@ -2086,6 +2167,7 @@ impl Canvas<'_> {
             }
         };
         let eco = r.eco;
+        let motion = r.motion;
         let pending_nv = r.nvidia.is_some() && display.nvenc.is_none();
         let encode = r.encode_us.map(|(mean, _)| mean as f64 / 1000.);
         let overload = encode.is_some_and(|v| v * r.target_fps as f64 >= 1000.);
@@ -2194,7 +2276,22 @@ impl Canvas<'_> {
         } else {
             "FPS относится к записи. NVENC показывает загрузку кодировщика всеми программами."
         };
-        self.txt(26, 474, 692, 12, false, MUTED, hint);
+        if running && eco && motion.is_some() {
+            self.txt(
+                26,
+                474,
+                692,
+                12,
+                false,
+                MUTED,
+                &format!(
+                    "Изменение GPU: {:.2}% выборки · NVENC учитывает все программы",
+                    motion.unwrap_or_default()
+                ),
+            );
+        } else {
+            self.txt(26, 474, 692, 12, false, MUTED, hint);
+        }
     }
     fn field_dummy(&mut self, x: i32, y: i32, k: &str, v: &str) {
         self.txt(x, y + 8, 496, 13, false, MUTED, k);
@@ -2347,6 +2444,7 @@ pub fn render(panel: &mut Panel, saved: &Settings, mode: Mode, bytes: usize, s: 
         7 => c.games(&d),
         8 => c.updates(&d),
         11 => c.diagnostic_page(mode, bytes),
+        12 => c.adaptive_page(&d),
         9 | 10 => {
             if let Some(g) = c.ui.gallery.take() {
                 if c.ui.page == 10 && g.selected < g.items.len() {
@@ -2430,7 +2528,7 @@ mod tests {
             ..Settings::default()
         };
         let mut p = Panel::new(&c, [load("400Regular"), load("700Bold")]);
-        for i in 0..=23 {
+        for i in 0..=24 {
             p.modal = None;
             p.page = if i >= 8 { 3 } else { i % 6 };
             if i >= 8 {
@@ -2531,6 +2629,9 @@ mod tests {
                 p.draft.separate = true;
                 p.draft.tracks_only = true;
             }
+            if i == 24 {
+                p.page = 12;
+            }
             if i == 23 {
                 p.page = 4;
                 p.draft.extra_keys = ["F5".into(), "Ctrl+F6".into()];
@@ -2544,6 +2645,9 @@ mod tests {
             }
             if i == 22 {
                 assert_eq!(p.at(682, 422), Some(Action::Toggle(18)));
+            }
+            if i == 24 {
+                assert_eq!(p.at(681, 242), Some(Action::Toggle(20)));
             }
             if i == 23 {
                 assert_eq!(p.at(508, 410), Some(Action::Edit(Field::Key(5))));

@@ -338,6 +338,7 @@ impl App {
         base.gain = self.cfg.gain;
         base.mic = self.cfg.mic;
         base.eco_buffer = self.cfg.eco_buffer;
+        base.adaptive = self.cfg.adaptive;
         base.idle_pause = self.cfg.idle_pause;
         base.idle_minutes = self.cfg.idle_minutes;
         base.games.clone_from(&self.cfg.games);
@@ -523,6 +524,7 @@ impl App {
             let h = unsafe { GetForegroundWindow() };
             let _ = self.ctl.send(Cmd::Economy {
                 enabled: eligible && ok,
+                adaptive: self.cfg.adaptive,
                 game: eligible && crate::games::protected_foreground(h, &self.cfg, self.session()),
             });
         }
@@ -1283,6 +1285,7 @@ impl App {
                     17 => &mut c.compatible_nvenc,
                     18 => &mut c.tracks_only,
                     19 => &mut c.eco_buffer,
+                    20 => &mut c.adaptive.gpu,
                     11 => &mut c.detect_games,
                     12 => &mut c.idle_pause,
                     13 => &mut c.games.get_mut(p.game).ok_or("Выберите игру.")?.arm,

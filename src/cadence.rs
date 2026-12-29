@@ -11,6 +11,83 @@ pub fn economical(enabled: bool, buffer: bool, recording: bool, game: bool) -> b
     enabled && buffer && !recording && !game
 }
 
+// Counts refer to 15,360 GPU samples, not all screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Adaptive {
+    pub gpu: bool,
+    pub low: u32,
+    pub medium: u32,
+    pub threshold: u32,
+}
+impl Default for Adaptive {
+    fn default() -> Self {
+        Self {
+            gpu: true,
+            low: 10,
+            medium: 30,
+            threshold: 5,
+        }
+    }
+}
+impl Adaptive {
+    pub fn valid(self) -> bool {
+        (1..=120).contains(&self.low)
+            && (self.low..=120).contains(&self.medium)
+            && (1..=30).contains(&self.threshold)
+    }
+}
+#[derive(Default)]
+pub struct Motion {
+    last: u64,
+    dirty: bool,
+    level: u32,
+    pub percent: Option<f64>,
+}
+impl Motion {
+    pub fn select(
+        &mut self,
+        fresh: bool,
+        result: i32,
+        slot: u64,
+        fps: u64,
+        config: Adaptive,
+    ) -> bool {
+        if result == -1 {
+            self.percent = None;
+            if fresh {
+                self.dirty = false;
+                return true;
+            }
+        }
+        if result >= 0 {
+            self.percent = Some(result as f64 / 153.6);
+            if result > 0 {
+                self.dirty = true;
+                let high = config.threshold * 15360 / 100;
+                self.level = if result as u32 >= high {
+                    fps as u32
+                } else if result as u32 >= high.div_ceil(4) {
+                    config.medium
+                } else {
+                    config.low
+                };
+            }
+        }
+        if self.dirty {
+            let interval = fps.div_ceil(u64::from(self.level.max(1)).min(fps));
+            if self.level as u64 >= fps || slot.saturating_sub(self.last) >= interval {
+                return true;
+            }
+        }
+        false
+    }
+    pub fn submitted(&mut self, slot: u64) {
+        self.last = slot;
+        self.dirty = false;
+    }
+}
+
 pub struct Cadence {
     fps: u64,
     interval: u64,
@@ -77,6 +154,57 @@ impl Cadence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_classification_and_pending_motion() {
+        let c = Adaptive::default();
+        let mut m = Motion::default();
+        assert!(m.select(true, -1, 0, 60, c));
+        m.submitted(0);
+        // unchanged screen even while the compositor sends frames
+        for slot in 1..60 {
+            assert!(!m.select(true, 0, slot, 60, c));
+        }
+        // gradual changes limited to 10 fps, preserve final update
+        m.submitted(60);
+        assert!(!m.select(true, 10, 61, 60, c));
+        assert!(!m.select(false, -2, 65, 60, c));
+        assert!(m.select(false, -2, 66, 60, c));
+        m.submitted(66);
+        assert!(!m.select(true, 200, 67, 60, c));
+        assert!(m.select(true, 200, 68, 60, c));
+        m.submitted(68);
+        assert!(m.select(true, 800, 69, 60, c));
+        m.submitted(69);
+        assert!(m.select(true, -1, 70, 60, c));
+        assert!(!m.select(false, -1, 71, 60, c));
+    }
+    #[test]
+    fn synthetic_gpu_motion_delivery_count() {
+        let cfg = Adaptive::default();
+        for (name, score, expected) in [
+            ("static", 0, 30),
+            ("minor", 12, 300),
+            ("medium", 250, 900),
+            ("active", 1600, 1800),
+        ] {
+            let mut rate = Cadence::new(60, 1);
+            let mut motion = Motion::default();
+            let mut count = 0;
+            for i in 0..1800 {
+                let fresh = motion.select(true, score, i, 60, cfg);
+                let decision = rate.decide(i, i, fresh, false, true);
+                if decision != Submit::Hold {
+                    motion.submitted(i);
+                    count += 1;
+                }
+                if decision == Submit::Key {
+                    rate.keyframe(i);
+                }
+            }
+            println!("{name}: submitted={count}, held={}", rate.held);
+            assert_eq!(count, expected);
+        }
+    }
     #[test]
     fn only_desktop_history_uses_savings() {
         for mask in 0..16 {

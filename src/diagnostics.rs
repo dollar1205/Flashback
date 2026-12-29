@@ -15,6 +15,7 @@ pub struct Report {
     pub missed: u64,
     pub held: u64,
     pub eco: bool,
+    pub motion: Option<f64>,
     pub nvidia: Option<(u32, i32)>,
     pub repeated: u64,
     pub elapsed: u64,
