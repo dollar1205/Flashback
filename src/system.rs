@@ -19,6 +19,27 @@ pub enum Target {
     Monitor(HMONITOR),
     Window(HWND),
 }
+/// Nominal current refresh of the exact selected monitor, or the monitor
+/// containing most of the selected window at capture start.
+pub fn refresh_rate(target: &Target) -> Option<u32> {
+    unsafe {
+        let monitor = match target {
+            Target::Monitor(m) => *m,
+            Target::Window(w) => MonitorFromWindow(*w, MONITOR_DEFAULTTONEAREST),
+        };
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = std::mem::size_of_val(&info) as u32;
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info.monitorInfo) == 0 {
+            return None;
+        }
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of_val(&mode) as u16;
+        if EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 {
+            return None;
+        }
+        (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+    }
+}
 pub struct Source {
     pub id: String,
     pub name: String,

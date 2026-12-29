@@ -304,7 +304,7 @@ fn iso(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
             check(dt > 0 && count + j <= sizes.len() / 4)?;
             if i == 0 {
                 // A quiet start may be represented by one long first sample.
-                t.fps = t.fps.max(((HZ + dt / 2) / dt).clamp(1, 240) as u32);
+                t.fps = t.fps.max(((HZ + dt / 2) / dt).clamp(1, 360) as u32);
             }
             check(time.abs_diff(0) < 1 << 50 && count as u64 * dt < 1 << 50)?;
             for _ in 0..count {

@@ -1338,7 +1338,7 @@ impl App {
                 };
                 let key = d.key();
                 if a != A::Cancel {
-                    let custom = d.custom_size();
+                    let custom = d.custom_value();
                     let data = match a {
                         A::Choice(i) => d.options.get(i).map(|v| v.0.as_str()),
                         A::Clear => Some(""),

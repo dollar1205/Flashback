@@ -283,6 +283,8 @@ pub struct Camera {
     pub audio_pid: Option<u32>,
     pub w: u16,
     pub h: u16,
+    pub fps: u32,
+    pub refresh_unknown: bool,
 }
 
 impl Camera {
@@ -305,6 +307,15 @@ impl Camera {
             } else {
                 resolve(&cfg.source)?
             };
+            let refresh = if cfg.fps == 0 {
+                crate::system::refresh_rate(&target)
+            } else {
+                None
+            };
+            let refresh_unknown = cfg.fps == 0 && refresh.is_none();
+            let mut actual = cfg.clone();
+            actual.fps = crate::cadence::resolved_fps(cfg.fps, refresh);
+            let cfg = &actual;
             let audio_pid = if cfg.game_pid != 0 {
                 Some(cfg.game_pid)
             } else if let Target::Window(hwnd) = &target {
@@ -451,6 +462,8 @@ impl Camera {
                 audio_pid,
                 w: w as u16,
                 h: h as u16,
+                fps: cfg.fps,
+                refresh_unknown,
             })
         }
     }

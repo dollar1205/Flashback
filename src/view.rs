@@ -104,7 +104,20 @@ pub struct Dialog {
     pub first: usize,
 }
 impl Dialog {
-    pub fn new(field: Field, title: &str, text: String, options: Vec<(String, String)>) -> Self {
+    pub fn new(
+        field: Field,
+        title: &str,
+        text: String,
+        mut options: Vec<(String, String)>,
+    ) -> Self {
+        if matches!(field, Field::Fps | Field::GameParam(0))
+            && !options.is_empty()
+            && !options.iter().any(|(s, _)| *s == text)
+        {
+            if let Ok(value) = text.parse::<u32>() {
+                options.push((text.clone(), fps_label(value)));
+            }
+        }
         let selected = options.iter().position(|(s, _)| *s == text).unwrap_or(0);
         Self {
             field,
@@ -120,7 +133,13 @@ impl Dialog {
             first: selected.saturating_sub(4),
         }
     }
-    pub fn custom_size(&self) -> Option<String> {
+    pub fn custom_value(&self) -> Option<String> {
+        if matches!(self.field, Field::Fps | Field::GameParam(0)) {
+            let value = self.text.trim().parse::<u32>().ok()?;
+            return (value == 0
+                || (crate::cadence::MIN_FPS..=crate::cadence::MAX_FPS).contains(&value))
+            .then(|| value.to_string());
+        }
         if self.field != Field::Size {
             return None;
         }
@@ -278,7 +297,13 @@ impl Panel {
                 c.width = x.parse().map_err(|_| "Ширина")?;
                 c.height = y.parse().map_err(|_| "Высота")?
             }
-            Fps => c.fps = num()?,
+            Fps => {
+                let v = num()?;
+                if v != 0 && !(crate::cadence::MIN_FPS..=crate::cadence::MAX_FPS).contains(&v) {
+                    return Err("FPS: по монитору или 30–360.".into());
+                }
+                c.fps = v;
+            }
             Adaptive(i) => {
                 *match i {
                     0 => &mut c.adaptive.low,
@@ -392,14 +417,14 @@ impl Panel {
             Source => ("Экран или окно", c.source.clone()),
             Size => ("Размер видео", format!("{}x{}", c.width, c.height)),
             Adaptive(i) => match i {
-                0 => ("Малые изменения, 1–120 FPS", c.adaptive.low.to_string()),
+                0 => ("Минимум буфера, 30–360 FPS", c.adaptive.low.to_string()),
                 1 => (
-                    "Средние изменения, 1–120 FPS",
+                    "Средние изменения, 30–360 FPS",
                     c.adaptive.medium.to_string(),
                 ),
                 _ => ("Порог полного FPS, 1–30%", c.adaptive.threshold.to_string()),
             },
-            Fps => ("Частота кадров, 10–120 FPS", c.fps.to_string()),
+            Fps => ("Максимальный FPS", c.fps.to_string()),
             Rate => ("Битрейт, 1000–100000 кбит/с", c.kbps.to_string()),
             Container => (
                 "Контейнер записи и клипов",
@@ -447,7 +472,7 @@ impl Panel {
                 };
                 (
                     [
-                        "Частота кадров, 10–120",
+                        "Максимальный FPS",
                         "Битрейт, 1000–100000 кбит/с",
                         "Клип, 5–600 секунд",
                     ][i as usize],
@@ -496,6 +521,15 @@ impl Panel {
 pub fn preselect(field: Field) -> Vec<(String, String)> {
     use Field::*;
     match field {
+        Fps | GameParam(0) => {
+            let mut list = vec![("0".into(), "По монитору · автоматически".into())];
+            list.extend(
+                [30, 45, 60, 75, 90, 120, 144, 165, 180, 240, 360]
+                    .into_iter()
+                    .map(|fps| (fps.to_string(), format!("{fps} FPS"))),
+            );
+            list
+        }
         Sort => crate::clips::SORT
             .iter()
             .enumerate()
@@ -901,6 +935,13 @@ fn codec(c: &Settings) -> &'static str {
         "H.264"
     }
 }
+fn fps_label(fps: u32) -> String {
+    if fps == 0 {
+        "По монитору".into()
+    } else {
+        format!("{fps} FPS")
+    }
+}
 fn keyname(s: &str) -> String {
     if s.is_empty() {
         "Не назначено".into()
@@ -924,7 +965,7 @@ impl Canvas<'_> {
             13,
             false,
             MUTED,
-            &format!("{}   ·   {} FPS   ·   {}", dims(c), c.fps, codec(c)),
+            &format!("{}   ·   {}   ·   {}", dims(c), fps_label(c.fps), codec(c)),
         );
         self.button(
             Record,
@@ -1042,14 +1083,7 @@ impl Canvas<'_> {
         self.field(Source, 26, 128, 323, "Источник видео", &src_label(c));
         self.field(Size, 365, 128, 197, "Разрешение", &dims(c));
         self.field(Codec, 26, 208, 201, "Кодек", codec(c));
-        self.field(
-            Fps,
-            243,
-            208,
-            144,
-            "Частота кадров",
-            &format!("{} FPS", c.fps),
-        );
+        self.field(Fps, 243, 208, 144, "Макс. FPS", &fps_label(c.fps));
         self.field(
             Rate,
             403,
@@ -1538,7 +1572,7 @@ impl Canvas<'_> {
             self.toggle(13, 26, 240, 390, "Запускать буфер для этой игры", g.arm);
             self.button(Action::DropProfile, 546, 240, 172, 34, "Удалить профиль", 2);
             for (i, (label, val)) in [
-                ("Частота кадров", g.fps),
+                ("Макс. FPS", g.fps),
                 ("Битрейт, кбит/с", g.kbps),
                 ("Длина клипа, с", g.seconds),
             ]
@@ -1551,7 +1585,11 @@ impl Canvas<'_> {
                     289,
                     220,
                     label,
-                    &val.to_string(),
+                    &if i == 0 {
+                        fps_label(val)
+                    } else {
+                        val.to_string()
+                    },
                 );
             }
             self.button(
@@ -2104,7 +2142,7 @@ impl Canvas<'_> {
             26,
             284,
             218,
-            "Малые изменения",
+            "Минимум / простой",
             &format!("{} FPS", c.adaptive.low),
         );
         self.field(
@@ -2130,7 +2168,7 @@ impl Canvas<'_> {
             13,
             false,
             MUTED,
-            "Покой: ключевые кадры. Активное движение: частота из раздела «Видео».",
+            "Покой: минимум FPS. Движение: до максимума из раздела «Видео».",
         );
         self.txt(
             26,
@@ -2139,7 +2177,7 @@ impl Canvas<'_> {
             13,
             false,
             MUTED,
-            "Малые детали проверяются по сетке GPU. Возможна потеря отдельных коротких изменений.",
+            "Краткие изменения между кадрами могут пропускаться, как при обычной записи.",
         );
         self.txt(
             26,
@@ -2272,7 +2310,7 @@ impl Canvas<'_> {
         } else if running && pending_nv {
             "Нет показания NVENC. Доступность счётчика зависит от драйвера NVIDIA."
         } else if running && eco {
-            "На статичном экране FPS снижается. NVENC учитывает все программы на видеокарте."
+            "В простое не ниже 30 FPS при достаточной скорости кодирования."
         } else {
             "FPS относится к записи. NVENC показывает загрузку кодировщика всеми программами."
         };
@@ -2324,6 +2362,8 @@ impl Canvas<'_> {
                 MUTED,
                 if d.field == Field::Size {
                     "Поиск или свой размер, например 1920x800"
+                } else if matches!(d.field, Field::Fps | Field::GameParam(0)) {
+                    "Выберите или введите свой FPS (30–360)"
                 } else if matches!(d.field, Field::Search | Field::Rename) {
                     "Введите текст"
                 } else if list {
@@ -2365,14 +2405,18 @@ impl Canvas<'_> {
                 );
             }
             if v.is_empty() {
-                if d.custom_size().is_some() {
+                if d.custom_value().is_some() {
                     self.button(
                         Action::Submit,
                         121,
                         y + 128,
                         502,
                         42,
-                        "Задать свой размер",
+                        if d.field == Field::Size {
+                            "Задать свой размер"
+                        } else {
+                            "Задать свой FPS"
+                        },
                         3,
                     )
                 } else {
@@ -2510,6 +2554,22 @@ mod tests {
         d.input('7');
         assert_eq!(d.first, 0);
         assert!(!d.matches().is_empty());
+    }
+    #[test]
+    fn fps_dialog_auto_manual_and_custom() {
+        for field in [Field::Fps, Field::GameParam(0)] {
+            let options = preselect(field);
+            assert_eq!(options[0].0, "0");
+            let mut d = Dialog::new(field, "FPS", "143".into(), options);
+            assert_eq!(d.options[d.selected].0, "143");
+            for ch in "174".chars() {
+                d.input(ch);
+            }
+            assert_eq!(d.custom_value().as_deref(), Some("174"));
+            d.text = "29".into();
+            assert!(d.custom_value().is_none());
+            assert_eq!(fps_label(0), "По монитору");
+        }
     }
     #[test]
     #[ignore = "needs system fonts"]

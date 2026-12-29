@@ -367,7 +367,7 @@ impl Sink<'_> {
     }
 }
 fn capture(
-    cfg: Settings,
+    mut cfg: Settings,
     buffer: bool,
     rx: &Receiver<Cmd>,
     pipe: &Pipe,
@@ -377,6 +377,10 @@ fn capture(
     cfg.validate()?;
     let runtime = Runtime::new(cfg.tracks() != 0)?;
     let mut cam = Camera::start(&cfg)?;
+    cfg.fps = cam.fps;
+    if cam.refresh_unknown {
+        pipe.info("Частота монитора недоступна. Используется 60 FPS.");
+    }
     let mut mixer = Mixer::open(&cfg, cam.audio_pid)?;
     let fmt = Format {
         w: cam.w,
@@ -455,8 +459,8 @@ fn capture(
     let mut closing: Option<(Disk, u64)> = None;
     let result = (|| -> Result<(), String> {
         loop {
-            let mut elapsed = epoch.elapsed().as_nanos() as u64;
-            let mut now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
+            let elapsed = epoch.elapsed().as_nanos() as u64;
+            let now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
             for cmd in rx.try_iter() {
                 let old = mode;
                 match cmd {
@@ -530,26 +534,29 @@ fn capture(
             }
             let eco = economical(enabled, mode.buffer, mode.record, game);
             let arrival = rate.next.max(elapsed * fps / 1_000_000_000);
-            let wait = rate.wait_ms(arrival, eco, force, !fmt.audio.is_empty());
-            let fresh = cam.grab(wait, eco)?;
-            if wait > 0 {
-                elapsed = epoch.elapsed().as_nanos() as u64;
-                now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
-            }
-            let frame = arrival.max(elapsed * fps / 1_000_000_000);
+            // The high-resolution session clock paces every slot. Never
+            // block DXGI beyond a frame deadline, even on a static desktop.
+            let fresh = cam.grab(0, eco)?;
+            let frame = arrival;
             let analyzing_now = eco && adaptive.gpu;
             if analyzing && !analyzing_now {
                 cam.motion(false, false);
+            }
+            if !eco {
                 motion = Default::default();
             }
             analyzing = analyzing_now;
-            let deliver = if analyzing {
-                let score = cam.motion(fresh, true);
-                motion.select(fresh, score, frame, fps, adaptive)
+            let target = if eco {
+                let score = if analyzing {
+                    cam.motion(fresh, true)
+                } else {
+                    -1
+                };
+                motion.rate(fresh, score, frame, fps, adaptive)
             } else {
-                fresh
+                fps
             };
-            let submit = rate.decide(arrival, frame, deliver, force, eco);
+            let submit = rate.decide(arrival, frame, target, force, eco);
             let watching = pipe.telemetry.watching.load(Relaxed);
             if submit != Submit::Hold {
                 let pts = frame * HZ / fps;
@@ -578,9 +585,6 @@ fn capture(
                 }
                 sink.emit(v)?;
                 encoded += 1;
-                if analyzing {
-                    motion.submitted(frame);
-                }
                 if encoded == 1 {
                     pipe.send(Notice::State(mode));
                     if cam.compatible {

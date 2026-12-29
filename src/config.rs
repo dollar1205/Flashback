@@ -10,6 +10,7 @@ pub struct Settings {
     pub monitor_dxgi: bool,
     pub width: u32,
     pub height: u32,
+    // 0 = current refresh rate of the selected source.
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
@@ -58,6 +59,7 @@ pub struct Game {
     pub arm: bool,
     #[serde(default)]
     pub monitor: Option<String>,
+    // 0 = current refresh rate of the selected source.
     pub fps: u32,
     pub kbps: u32,
     pub seconds: u32,
@@ -236,7 +238,7 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<(), String> {
         if !self.adaptive.valid() {
-            return Err("Адаптация: 1–120 FPS, малое ≤ среднее, порог 1–30%.".into());
+            return Err("Адаптация: 30–360 FPS, минимум ≤ среднее, порог 1–30%.".into());
         }
         if !(1..=240).contains(&self.idle_minutes) || self.games.len() > 96 {
             return Err("Простой от 1 до 240 минут. До 96 профилей.".into());
@@ -263,13 +265,14 @@ impl Settings {
         {
             return Err("Нужны чётные размеры от 320 × 240 до 4096 × 4096.".into());
         }
-        if !(10..=120).contains(&self.fps)
+        if (self.fps != 0
+            && !(crate::cadence::MIN_FPS..=crate::cadence::MAX_FPS).contains(&self.fps))
             || !(1000..=100000).contains(&self.kbps)
             || !(1..=7).contains(&self.preset)
             || !(1..=5).contains(&self.gop)
         {
             return Err(
-                "Проверьте FPS (10–120), битрейт (1000–100000), P1–P7 и интервал (1–5 с).".into(),
+                "Проверьте FPS (по монитору или 30–360), битрейт (1000–100000), P1–P7 и интервал (1–5 с).".into(),
             );
         }
         if !(5..=600).contains(&self.seconds) || !(8..=4096).contains(&self.limit_mb) {
@@ -331,13 +334,28 @@ impl Settings {
         }
         Ok(())
     }
+    fn migrate_fps(&mut self) {
+        // Preserve the saved manual maximum, except legacy values below 30.
+        let floor = crate::cadence::MIN_FPS;
+        if self.fps > 0 {
+            self.fps = self.fps.max(floor);
+        }
+        for g in &mut self.games {
+            if g.fps > 0 {
+                g.fps = g.fps.max(floor);
+            }
+        }
+        self.adaptive.low = self.adaptive.low.max(floor);
+        self.adaptive.medium = self.adaptive.medium.max(self.adaptive.low);
+    }
     pub fn load() -> Result<Self, String> {
         let p = app_dir().join("settings.json");
         if !p.exists() {
             return Ok(Self::default());
         }
         let data = std::fs::read(p).map_err(|e| e.to_string())?;
-        let cfg: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        let mut cfg: Self = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        cfg.migrate_fps();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -473,6 +491,23 @@ mod tests {
         assert!(c.validate().is_err());
     }
     #[test]
+    fn economy_migrates_legacy_fps() {
+        let mut c: Settings = serde_json::from_str(
+            r#"{"fps":24,"adaptive":{"low":10,"medium":30,"threshold":5,"gpu":true}}"#,
+        )
+        .unwrap();
+        c.migrate_fps();
+        assert_eq!((c.fps, c.adaptive.low, c.adaptive.medium), (30, 30, 30));
+        for fps in [0, 30, 144, 240, 360] {
+            c.fps = fps;
+            assert!(c.validate().is_ok());
+        }
+        for fps in [1, 29, 361] {
+            c.fps = fps;
+            assert!(c.validate().is_err());
+        }
+    }
+    #[test]
     fn economy_migrates_and_can_be_disabled() {
         let mut c: Settings = serde_json::from_str(r#"{"fps":90,"preset":7}"#).unwrap();
         assert!(c.eco_buffer);
@@ -547,7 +582,7 @@ mod game_tests {
         assert!(game.settings(&cfg).use_duplication());
         assert_eq!(game.settings(&cfg).source, "primary");
         assert!(!cfg.auto_update);
-        cfg.games[0].fps = 0;
+        cfg.games[0].fps = 29;
         assert!(cfg.validate().is_err());
         cfg.games.clear();
         cfg.idle_minutes = 0;
