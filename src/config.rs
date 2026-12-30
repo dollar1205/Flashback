@@ -47,6 +47,7 @@ pub struct Settings {
     #[serde(skip)]
     pub start_muted: bool,
     pub games: Vec<Game>,
+    pub resume_record: bool,
     pub idle_pause: bool,
     pub idle_minutes: u32,
     #[serde(skip)]
@@ -177,6 +178,7 @@ impl Default for Settings {
             auto_update: false,
             start_muted: false,
             games: vec![],
+            resume_record: false,
             idle_pause: false,
             idle_minutes: 10,
             game_window: 0,
@@ -602,5 +604,38 @@ mod game_tests {
         cfg.games.clear();
         cfg.idle_minutes = 0;
         assert!(cfg.validate().is_err());
+    }
+}
+
+impl Mode {
+    pub fn resume_after(self, sleep: bool, enabled: bool, requested_buffer: bool) -> (bool, bool) {
+        (
+            self.buffer || self.busy && requested_buffer,
+            sleep && enabled && self.record,
+        )
+    }
+}
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn sleep_requires_opt_in_and_preserves_buffer_choice() {
+        let cfg: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.resume_record);
+        for buffer in [false, true] {
+            let mode = Mode {
+                record: true,
+                buffer,
+                ..Default::default()
+            };
+            assert_eq!(mode.resume_after(true, false, false), (buffer, false));
+            assert_eq!(mode.resume_after(false, true, false), (buffer, false));
+            assert_eq!(mode.resume_after(true, true, false), (buffer, true));
+        }
+        let busy = Mode {
+            busy: true,
+            ..Default::default()
+        };
+        assert_eq!(busy.resume_after(true, true, true), (true, false));
     }
 }

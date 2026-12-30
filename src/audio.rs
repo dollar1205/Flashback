@@ -411,8 +411,105 @@ impl Aac {
         }
     }
 }
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
+#[implement(IMMNotificationClient)]
+struct Defaults(Arc<AtomicU8>);
+impl IMMNotificationClient_Impl for Defaults_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> W<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> W<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> W<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(
+        &self,
+        _: &PCWSTR,
+        _: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+    ) -> W<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> W<()> {
+        if role == eConsole {
+            if flow == eCapture {
+                self.0.fetch_or(4, Ordering::Relaxed);
+            }
+            if flow == eRender {
+                self.0.fetch_or(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+}
+struct Subscription(IMMDeviceEnumerator, IMMNotificationClient, Arc<AtomicU8>);
+impl Subscription {
+    fn new() -> W<Self> {
+        let en = enumerator()?;
+        let bits = Arc::new(AtomicU8::new(0));
+        let callback: IMMNotificationClient = Defaults(bits.clone()).into();
+        unsafe {
+            en.RegisterEndpointNotificationCallback(&callback)?;
+        }
+        Ok(Self(en, callback, bits))
+    }
+}
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.UnregisterEndpointNotificationCallback(&self.1);
+        }
+    }
+}
+struct Input {
+    slot: usize,
+    source: Option<Source>,
+    key: String,
+    next_retry: u64,
+    silence: VecDeque<[i16; 2]>,
+}
+impl Input {
+    fn queue(&mut self) -> &mut VecDeque<[i16; 2]> {
+        match &mut self.source {
+            Some(s) => &mut s.queue,
+            None => &mut self.silence,
+        }
+    }
+    fn poll(
+        &mut self,
+        origin: i64,
+        base: u64,
+        now: u64,
+        notify: &mut impl FnMut(usize, bool),
+    ) -> W<()> {
+        if let Some(src) = &mut self.source {
+            if let Err(e) = src.poll(origin, base, now) {
+                if self.key != "default" && !self.key.starts_with("id:") {
+                    return Err(e);
+                }
+                self.source = None;
+                self.next_retry = now + HZ;
+                notify(self.slot, false);
+            }
+        } else if now >= self.next_retry {
+            self.next_retry = now + 2 * HZ;
+            if let Ok(src) = Source::open(self.slot, &self.key, None) {
+                if unsafe { src.client.Start() }.is_ok() {
+                    self.source = Some(src);
+                    notify(self.slot, true);
+                }
+            }
+        }
+        Ok(())
+    }
+}
 pub struct Mixer {
-    inputs: Vec<Source>,
+    inputs: Vec<Input>,
+    defaults: Option<Subscription>,
     packets: Vec<Sample>,
     mix_track: bool,
     mirror_audio: bool,
@@ -428,6 +525,11 @@ pub struct Mixer {
 }
 impl Mixer {
     pub fn open(cfg: &Settings, video_pid: Option<u32>) -> Res<Self> {
+        let defaults = if cfg.sound.iter().any(|s| s == "default") {
+            Subscription::new().ok()
+        } else {
+            None
+        };
         let mut inputs = vec![];
         let mut labels = vec![];
         let mut first_process = None;
@@ -462,7 +564,18 @@ impl Mixer {
             if i == 0 {
                 first_process = pid;
             }
-            inputs.push(Source::connect(i, s, None, pid).map_err(|e| format!("{label} · {e}"))?);
+            let source = match Source::connect(i, s, None, pid) {
+                Ok(src) => Some(src),
+                Err(_) if pid.is_none() => None,
+                Err(e) => return Err(format!("{label} · {e}")),
+            };
+            inputs.push(Input {
+                slot: i,
+                source,
+                key: s.clone(),
+                next_retry: 0,
+                silence: VecDeque::new(),
+            });
             if cfg.separate {
                 labels.push(cfg.track_name(i));
             }
@@ -478,6 +591,7 @@ impl Mixer {
         Ok(Self {
             mix_track: cfg.mix_track() && inputs.len() > 1,
             mirror_audio,
+            defaults,
             inputs,
             packets: Vec::with_capacity(labels.len() * 2),
             aac,
@@ -494,10 +608,21 @@ impl Mixer {
             origin: 0,
         })
     }
-    pub fn start(&mut self) -> Res<()> {
+    pub fn start(&mut self, mut missing: impl FnMut(usize)) -> Res<()> {
         self.origin = qpc();
-        for source in &self.inputs {
-            unsafe { source.client.Start().map_err(fail)? }
+        for input in &mut self.inputs {
+            if let Some(src) = &input.source {
+                if let Err(e) = unsafe { src.client.Start() } {
+                    if input.key != "default" && !input.key.starts_with("id:") {
+                        return Err(fail(e));
+                    }
+                    input.source = None;
+                }
+            }
+            if input.source.is_none() {
+                missing(input.slot);
+                input.next_retry = HZ;
+            }
         }
         Ok(())
     }
@@ -520,7 +645,12 @@ impl Mixer {
             self.mic.configure(settings);
         }
     }
-    pub fn pump(&mut self, now: u64, finish: bool) -> Res<std::vec::Drain<'_, Sample>> {
+    pub fn pump(
+        &mut self,
+        now: u64,
+        finish: bool,
+        mut notify: impl FnMut(usize, bool),
+    ) -> Res<std::vec::Drain<'_, Sample>> {
         let out = &mut self.packets;
         out.clear();
         if self.inputs.is_empty() {
@@ -529,11 +659,28 @@ impl Mixer {
         if now.saturating_sub(self.cursor) > HZ * 4 {
             return Err("Прерван захват звука. Перезапустите буфер.".into());
         }
+        let changed = self
+            .defaults
+            .as_ref()
+            .map_or(0, |sub| sub.2.swap(0, Ordering::Relaxed));
         for src in &mut self.inputs {
-            src.poll(self.origin, self.cursor, now).map_err(fail)?;
+            if changed & (1 << src.slot) != 0 && src.key == "default" {
+                src.source = None;
+                src.next_retry = now;
+                if src.slot == 2 {
+                    self.mic.reset();
+                }
+                notify(src.slot, false);
+            }
+            let connected = src.source.is_some();
+            src.poll(self.origin, self.cursor, now, &mut notify)
+                .map_err(fail)?;
+            if src.slot == 2 && connected != src.source.is_some() {
+                self.mic.reset();
+            }
             if src.slot == 2 && self.cursor < self.mic_silent_until {
                 for frame in src
-                    .queue
+                    .queue()
                     .iter_mut()
                     .take((self.mic_silent_until - self.cursor) as usize)
                 {
@@ -550,7 +697,7 @@ impl Mixer {
         while self.cursor + 1024 <= through {
             voice::route(
                 self.mix_track,
-                self.inputs.iter_mut().map(|s| (s.slot, &mut s.queue)),
+                self.inputs.iter_mut().map(|s| (s.slot, s.queue())),
                 &mut self.pcm,
                 self.gain,
                 self.mute,

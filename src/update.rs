@@ -111,15 +111,73 @@ fn swap(
     if old.try_exists()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    fs::rename(target, old)?;
-    if fs::rename(stage, target).is_ok() {
-        if trial(target) {
-            return Ok(true);
-        }
-        fs::rename(target, stage)?;
+    if !stage.is_file() {
+        return Ok(false);
     }
-    fs::rename(old, target)?;
+    // Keep an independent durable fallback before changing the launch path.
+    // Never rename the installed executable away, even briefly.
+    let mut backup = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(old)?;
+    let saved = fs::File::open(target)
+        .and_then(|mut source| io::copy(&mut source, &mut backup))
+        .and_then(|_| backup.sync_all());
+    drop(backup);
+    if let Err(e) = saved {
+        let _ = fs::remove_file(old);
+        return Err(e);
+    }
+    if replace(stage, target).is_err() {
+        let _ = fs::remove_file(old);
+        return Ok(false);
+    }
+    if trial(target) {
+        return Ok(true);
+    }
+    replace(old, target)?;
     Ok(false)
+}
+#[cfg(not(windows))]
+fn replace(source: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(source, target)
+}
+
+#[cfg(windows)]
+fn replace(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    // On Windows 11 POSIX replacement permits open handles on the previous
+    // image. The old process continues using its original mapped image.
+    let name: Vec<u16> = std::path::absolute(target)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    let bytes = u32::try_from(name.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes as usize;
+    let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    let file = fs::OpenOptions::new().access_mode(DELETE).open(source)?;
+    unsafe {
+        let raw = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*raw).Anonymous.Flags = 1 | 2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        (*raw).FileNameLength = bytes;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*raw).FileName).cast::<u16>(),
+            name.len(),
+        );
+        if SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            raw.cast(),
+            size as u32,
+        ) != 0
+        {
+            return Ok(());
+        }
+    }
+    drop(file);
+    fs::rename(source, target)
 }
 #[cfg(windows)]
 pub use platform::*;
@@ -397,6 +455,9 @@ mod platform {
     fn event(pid: u32) -> Vec<u16> {
         wide(&format!("Local\\Flashback.Ready.{pid}"))
     }
+    pub fn is_trial() -> bool {
+        std::env::var(READY_PID).is_ok_and(|s| s.parse::<u32>().is_ok())
+    }
     pub fn acknowledge() -> bool {
         let Some(id) = std::env::var(READY_PID)
             .ok()
@@ -513,6 +574,23 @@ mod tests {
         assert!(parse(&serde_json::to_vec(&m).unwrap()).unwrap().is_none());
     }
     #[test]
+    fn missing_stage_keeps_original() {
+        let dir = std::env::temp_dir().join(format!("fb-no-stage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(FILE);
+        fs::write(&target, b"original").unwrap();
+        assert!(!swap(
+            &target,
+            &dir.join("absent"),
+            &dir.join("backup"),
+            |_| unreachable!()
+        )
+        .unwrap());
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        assert!(!dir.join("backup").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn recover_after_failed_start() {
         let dir = std::env::temp_dir().join(format!("flashback-swap-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -523,6 +601,8 @@ mod tests {
         fs::write(&s, "trial").unwrap();
         assert!(!swap(&t, &s, &b, |_| false).unwrap());
         assert_eq!(fs::read(&t).unwrap(), b"good");
+        assert!(!s.exists());
+        fs::write(&s, "trial").unwrap();
         assert!(swap(&t, &s, &b, |_| true).unwrap());
         assert_eq!(fs::read(&b).unwrap(), b"good");
         assert_eq!(fs::read(&t).unwrap(), b"trial");

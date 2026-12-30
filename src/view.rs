@@ -1655,14 +1655,13 @@ impl Canvas<'_> {
                 },
             );
         }
-        self.txt(
+        self.toggle(
+            22,
             26,
-            465,
-            690,
-            13,
-            false,
-            MUTED,
-            "Пауза освобождает буфер. Непрерывная запись при простое продолжается.",
+            451,
+            692,
+            "После сна продолжать запись в новом файле",
+            c.resume_record,
         );
     }
     fn gallery(&mut self, c: &crate::clips::Catalog) {

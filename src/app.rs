@@ -42,6 +42,7 @@ struct App {
     last_game: usize,
     live: Option<Box<Settings>>,
     paused: bool,
+    resume_record: bool,
     asleep: bool,
     want_buffer: bool,
     panel: Option<Panel>,
@@ -286,7 +287,7 @@ impl App {
                         }
                     }
                     let text = if self.paused && !m.active() {
-                        "Буфер на паузе. История очищена."
+                        "Захват на паузе. История очищена."
                     } else if m.muted != old.muted && m.active() {
                         if m.muted {
                             "Микрофон заглушён в записи"
@@ -339,6 +340,7 @@ impl App {
         base.mic = self.cfg.mic;
         base.eco_buffer = self.cfg.eco_buffer;
         base.adaptive = self.cfg.adaptive;
+        base.resume_record = self.cfg.resume_record;
         base.idle_pause = self.cfg.idle_pause;
         base.idle_minutes = self.cfg.idle_minutes;
         base.games.clone_from(&self.cfg.games);
@@ -396,6 +398,13 @@ impl App {
             self.live = None;
         }
         let update_changed = self.cfg.auto_update != next.auto_update;
+        if self.paused && self.resume_record && !next.resume_record {
+            self.resume_record = false;
+            self.paused = self.want_buffer;
+            if !self.paused {
+                self.live = None;
+            }
+        }
         self.cfg = next;
         if update_changed {
             self.schedule_update(false);
@@ -542,6 +551,7 @@ impl App {
     fn begin(&mut self, chosen: Settings, buffer: bool) {
         self.probe.clear();
         self.paused = false;
+        self.resume_record = false;
         self.mode.busy = true;
         self.want_buffer = buffer;
         if chosen.game_window != 0 {
@@ -640,7 +650,10 @@ impl App {
             self.asleep = true;
         }
         if self.mode.active() && (sleep || self.mode.buffer && !self.mode.record) {
-            self.paused = self.mode.buffer || self.mode.busy && self.want_buffer;
+            (self.want_buffer, self.resume_record) =
+                self.mode
+                    .resume_after(sleep, self.cfg.resume_record, self.want_buffer);
+            self.paused = self.want_buffer || self.resume_record;
             if let Some(live) = self.live.as_mut() {
                 live.start_muted = self.mode.muted;
             }
@@ -653,7 +666,7 @@ impl App {
             return;
         }
         let idle = self.cfg.idle_pause && crate::games::idle() >= self.cfg.idle_minutes * 60000;
-        if self.paused && !self.mode.active() && !idle {
+        if self.paused && !self.mode.active() && (!idle || self.resume_record) {
             let mut chosen = self
                 .live
                 .take()
@@ -661,7 +674,12 @@ impl App {
                 .unwrap_or_else(|| self.cfg.clone());
             chosen.gain = self.cfg.gain;
             chosen.mic = self.cfg.mic;
-            self.begin(chosen, true);
+            let record = self.resume_record;
+            let buffer = self.want_buffer;
+            self.begin(chosen, buffer);
+            if buffer && record && self.mode.busy {
+                let _ = self.ctl.send(Cmd::Record);
+            }
         } else if idle && !self.paused {
             self.pause_capture(false);
         }
@@ -874,7 +892,7 @@ impl App {
             );
             sep();
             if self.paused {
-                add(12, "Отменить возобновление буфера", 0);
+                add(12, "Отменить возобновление захвата", 0);
             }
             add(13, "Диагностика", 0);
             add(10, "Обновления", 0);
@@ -1286,6 +1304,7 @@ impl App {
                     18 => &mut c.tracks_only,
                     19 => &mut c.eco_buffer,
                     20 => &mut c.adaptive.gpu,
+                    22 => &mut c.resume_record,
                     21 => &mut c.async_nvenc,
                     11 => &mut c.detect_games,
                     12 => &mut c.idle_pause,
@@ -1741,6 +1760,7 @@ pub fn run() {
             last_game: 0,
             live: None,
             paused: false,
+            resume_record: false,
             asleep: false,
             want_buffer: false,
             ctl: Controller::new(hwnd),
@@ -1759,7 +1779,7 @@ pub fn run() {
         };
         let tray = app.tray(NIM_ADD, None);
         let binding = app.register(&app.cfg);
-        let trial_ok = tray && fault.is_none();
+        let trial_ok = tray && fault.is_none() && binding.is_ok();
         if let Some(err) = fault {
             app.report(format!("Ошибка настроек · {err}"), true, true);
         } else if let Err(err) = binding {
@@ -1777,16 +1797,31 @@ pub fn run() {
             app.command(A::Arm);
         }
         let rollback = std::env::args_os().any(|v| v == "--rollback");
-        let trial = trial_ok && crate::update::acknowledge();
+        let trial = crate::update::is_trial();
         app.schedule_update(!rollback && !trial);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
         if std::env::args_os().any(|v| v == "--settings") || !tray {
             PostMessageW(hwnd, SHOW, 0, 0);
         }
+        // Confirm only after the message loop can actually process events.
+        let mut confirm = trial && trial_ok;
+        if confirm {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if confirm
+                && APP.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|app| !app.cfg.arm_on_launch || app.mode.buffer)
+                })
+            {
+                confirm = false;
+                crate::update::acknowledge();
+            }
         }
         let mut app = APP.with(|slot| slot.borrow_mut().take().unwrap());
         app.probe.clear();

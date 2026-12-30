@@ -186,27 +186,32 @@ fn disk_start(
     header: Vec<u8>,
     files: &mut Vec<JoinHandle<()>>,
 ) -> Result<Disk, String> {
-    if let Some(parent) = path.parent() {
-        (if organized {
-            crate::clips::ensure_folder(parent)
-        } else {
-            std::fs::create_dir_all(parent)
-        })
-        .map_err(|e| format!("Папка записи · {e}"))?;
-    }
-    let mut writer =
-        Writer::create(&path, f, header).map_err(|e| format!("Не удалось начать запись · {e}"))?;
-    let (tx, rx) = sync_channel::<Sample>(128);
+    // Keep folder creation, file opens and sync_data off the capture clock.
+    let capacity = (f.fps as usize + 47 * f.audio.len()).clamp(128, 512);
+    let (tx, rx) = sync_channel::<Sample>(capacity);
     let report = pipe.clone();
-    files.push(thread::spawn(move || {
-        while let Ok(packet) = rx.recv() {
-            if let Err(e) = writer.put(&packet) {
-                report.err(format!("Ошибка диска · {e}"));
-                return;
-            }
-        }
-        report.saved(writer.finish());
-    }));
+    files.push(
+        thread::Builder::new()
+            .name("record-writer".into())
+            .spawn(move || {
+                let write = || -> std::io::Result<PathBuf> {
+                    if let Some(parent) = path.parent() {
+                        if organized {
+                            crate::clips::ensure_folder(parent)?;
+                        } else {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let mut writer = Writer::create(&path, f, header)?;
+                    while let Ok(packet) = rx.recv() {
+                        writer.put(&packet)?;
+                    }
+                    writer.finish()
+                };
+                report.saved(write());
+            })
+            .map_err(|e| format!("Не удалось запустить запись · {e}"))?,
+    );
     Ok(Disk { tx })
 }
 // Diagnostics are opt-in. A session summary and one line per completed
@@ -345,7 +350,11 @@ struct AudioWorker {
     progress: Vec<u64>,
 }
 impl AudioWorker {
-    fn open(cfg: &Settings, pid: Option<u32>) -> Result<(Self, Vec<String>, Instant), String> {
+    fn open(
+        cfg: &Settings,
+        pid: Option<u32>,
+        pipe: &Pipe,
+    ) -> Result<(Self, Vec<String>, Instant), String> {
         let (packets, output) = sync_channel(if cfg.tracks() == 0 { 0 } else { 512 });
         if cfg.tracks() == 0 {
             return Ok((
@@ -361,6 +370,7 @@ impl AudioWorker {
         }
         let (control, commands) = channel();
         let (ready, result) = sync_channel(1);
+        let pipe = pipe.clone();
         let cfg = cfg.clone();
         let thread = thread::Builder::new()
             .name("audio".into())
@@ -368,7 +378,16 @@ impl AudioWorker {
                 let init = (|| -> Result<_, String> {
                     let runtime = Runtime::new(true)?;
                     let mut mixer = Mixer::open(&cfg, pid)?;
-                    mixer.start()?;
+                    mixer.start(|slot| {
+                        let name = if slot == 2 {
+                            "Микрофон"
+                        } else {
+                            "Звук ПК"
+                        };
+                        pipe.err(format!(
+                            "{name} недоступен. Записывается тишина до подключения."
+                        ));
+                    })?;
                     if cfg.start_muted {
                         mixer.toggle_mute(0);
                     }
@@ -387,12 +406,26 @@ impl AudioWorker {
                 let now = || (epoch.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64;
                 let mut deadline = epoch;
                 fn send(
+                    pipe: &Pipe,
                     mixer: &mut Mixer,
                     packets: &SyncSender<Sample>,
                     now: u64,
                     finish: bool,
                 ) -> Result<(), String> {
-                    for sample in mixer.pump(now, finish)? {
+                    for sample in mixer.pump(now, finish, |slot, online| {
+                        let name = if slot == 2 {
+                            "Микрофон"
+                        } else {
+                            "Звук ПК"
+                        };
+                        if online {
+                            pipe.info(format!("{name} · подключение восстановлено"));
+                        } else {
+                            pipe.err(format!(
+                                "{name} · устройство потеряно, временно пишется тишина"
+                            ));
+                        }
+                    })? {
                         packets.try_send(sample).map_err(|_| {
                             "Очередь аудио переполнена: видеопоток не успевает принимать звук."
                                 .to_owned()
@@ -406,13 +439,15 @@ impl AudioWorker {
                     match commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     {
                         Ok(AudioCmd::Abort) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                        Ok(AudioCmd::Finish(end)) => return send(&mut mixer, &packets, end, true),
+                        Ok(AudioCmd::Finish(end)) => {
+                            return send(&pipe, &mut mixer, &packets, end, true)
+                        }
                         Ok(AudioCmd::Mute(at)) => {
                             mixer.toggle_mute(at);
                         }
                         Ok(AudioCmd::Mix(g, v, at)) => mixer.configure(g, v, at),
                         Err(RecvTimeoutError::Timeout) => {
-                            send(&mut mixer, &packets, now(), false)?;
+                            send(&pipe, &mut mixer, &packets, now(), false)?;
                             deadline = Instant::now() + Duration::from_millis(10);
                         }
                     }
@@ -558,7 +593,7 @@ fn capture(
         }
         runtime.wait(Duration::from_millis(10));
     }
-    let (mut audio, labels, epoch) = AudioWorker::open(&cfg, cam.audio_pid)?;
+    let (mut audio, labels, epoch) = AudioWorker::open(&cfg, cam.audio_pid, pipe)?;
     let fmt = Format {
         w: cam.w,
         h: cam.h,
