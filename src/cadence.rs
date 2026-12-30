@@ -55,6 +55,7 @@ pub struct Motion {
     high_until: u64,
     medium_until: u64,
     pub percent: Option<f64>,
+    last_result: Option<u64>,
 }
 impl Motion {
     // Stay at the higher rate for 250 ms after movement, avoiding oscillation
@@ -68,6 +69,7 @@ impl Motion {
                 self.high_until = slot + hold;
             }
         } else if result >= 0 {
+            self.last_result = Some(slot);
             self.percent = Some(result as f64 / 153.6);
             let high = config.threshold * 15360 / 100;
             if result as u32 >= high {
@@ -75,6 +77,15 @@ impl Motion {
             } else if result as u32 >= high.div_ceil(4) {
                 self.medium_until = slot + hold;
             }
+        }
+        // Busy/readback pending is not evidence of motion. Only fall back
+        // after a genuinely stale result; an unavailable shader (-1) is
+        // still fail-open on new frames.
+        if self
+            .last_result
+            .is_some_and(|last| slot.saturating_sub(last) >= hold)
+        {
+            self.percent = None;
         }
         let target = if slot < self.high_until {
             fps
@@ -84,6 +95,53 @@ impl Motion {
             u64::from(config.low)
         };
         target.max(u64::from(MIN_FPS)).min(fps)
+    }
+}
+
+/// Sample at most 60 times a second and preserve the latest image when
+/// ticks are skipped. Pending GPU results can still be collected every tick.
+#[derive(Default)]
+pub struct AnalysisClock {
+    dirty: bool,
+    next: u64,
+}
+impl AnalysisClock {
+    pub fn dispatch(&mut self, fresh: bool, slot: u64, fps: u64) -> bool {
+        self.dirty |= fresh;
+        if self.dirty && slot >= self.next {
+            self.dirty = false;
+            self.next = slot + fps.div_ceil(60);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn retry(&mut self) {
+        self.dirty = true;
+    }
+}
+/// Adaptive presentation timestamps use an exact rational timebase rather
+/// than alternating maximum-refresh intervals (e.g. 4/5 ticks at 144 Hz).
+/// Forced frames and transitions stay monotonic and on the session timeline.
+#[derive(Default)]
+pub struct Presentation {
+    last: Option<u64>,
+    target: u64,
+}
+impl Presentation {
+    pub fn pts(&mut self, slot: u64, fps: u64, target: u64, eco: bool, hz: u64) -> u64 {
+        let target = if eco { target.min(fps).max(1) } else { fps };
+        let clock = slot * hz / fps;
+        let grid = (slot * target / fps) * hz / target;
+        let pts = if self.target == target && self.last.is_none_or(|last| grid > last) {
+            grid
+        } else {
+            clock
+        };
+        self.target = target;
+        let pts = self.last.map_or(pts, |last| pts.max(last + 1));
+        self.last = Some(pts);
+        pts
     }
 }
 
@@ -141,7 +199,7 @@ impl Cadence {
     }
 
     pub fn keyframe(&mut self, slot: u64) {
-        self.key = slot;
+        self.key = self.key.max(slot);
     }
 }
 
@@ -216,6 +274,53 @@ mod tests {
                     assert_ne!(action, Submit::Hold);
                 }
             }
+        }
+    }
+    #[test]
+    fn busy_is_not_movement_and_readback_is_throttled() {
+        let mut m = Motion::default();
+        let cfg = Adaptive::default();
+        assert_eq!(m.rate(true, 0, 0, 144, cfg), 30);
+        for slot in 1..144 {
+            assert_eq!(m.rate(true, -4, slot, 144, cfg), 30);
+        }
+        assert_eq!(m.percent, None);
+        let mut a = AnalysisClock::default();
+        assert_eq!((0..360).filter(|&s| a.dispatch(true, s, 360)).count(), 60);
+        a.retry();
+        assert!(a.dispatch(false, 360, 360));
+        assert!(!a.dispatch(false, 366, 360));
+    }
+    #[test]
+    fn adaptive_pts_are_uniform_and_monotonic() {
+        for fps in [59, 75, 144, 165, 240, 360] {
+            let mut cadence = Cadence::new(fps, 1);
+            let mut p = Presentation::default();
+            let mut pts = vec![];
+            for slot in 0..fps * 4 {
+                let action = cadence.decide(slot, slot, 30, false, true);
+                if action == Submit::Key {
+                    cadence.keyframe(slot);
+                }
+                if action != Submit::Hold {
+                    pts.push(p.pts(slot, fps, 30, true, 48000));
+                }
+            }
+            assert!(pts.windows(2).all(|pair| pair[1] - pair[0] == 1600));
+            let x = p.pts(fps * 4, fps, fps, false, 48000);
+            assert!(x > *pts.last().unwrap());
+        }
+    }
+    #[test]
+    fn rate_changes_and_missed_slots_remain_monotonic() {
+        let mut p = Presentation::default();
+        let mut end = None;
+        for slot in (0..10000).filter(|s| s % 7 != 3) {
+            let target = [30, 45, 165][(slot / 13) as usize % 3];
+            let pts = p.pts(slot, 165, target, true, 48000);
+            assert!(end.is_none_or(|x| pts > x));
+            assert!(pts.abs_diff(slot * 48000 / 165) <= 1600);
+            end = Some(pts);
         }
     }
     #[test]

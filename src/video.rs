@@ -96,6 +96,7 @@ extern "C" {
         hevc: i32,
         vendor: u32,
         compatible: u32,
+        asynchronous: u32,
         status: *mut crate::nv_status::Status,
     ) -> i32;
     fn fb_close(ctx: *mut c_void);
@@ -111,6 +112,10 @@ extern "C" {
     fn fb_encode(ctx: *mut c_void, idx: u64, force: i32, out: *mut *mut u8, len: *mut u32) -> i32;
     fn fb_motion(ctx: *mut c_void, fresh: i32, enabled: i32) -> i32;
     fn fb_release(ctx: *mut c_void) -> i32;
+    fn fb_async_enabled(ctx: *mut c_void) -> i32;
+    fn fb_async_submit(ctx: *mut c_void, idx: u64, force: i32) -> i32;
+    fn fb_async_read(ctx: *mut c_void, wait: u32, out: *mut *mut u8, len: *mut u32) -> i32;
+    fn fb_async_release(ctx: *mut c_void) -> i32;
 }
 struct Encoder(*mut c_void);
 impl Drop for Encoder {
@@ -285,8 +290,17 @@ pub struct Camera {
     pub h: u16,
     pub fps: u32,
     pub refresh_unknown: bool,
+    pub asynchronous: bool,
+    queued: std::collections::VecDeque<(FrameJob, std::time::Instant)>,
 }
 
+pub struct FrameJob {
+    pub slot: u64,
+    pub pts: u64,
+    pub force: bool,
+    pub fresh: bool,
+    pub timer: Option<std::time::Instant>,
+}
 impl Camera {
     pub fn start(cfg: &Settings) -> Res<Self> {
         unsafe {
@@ -405,7 +419,7 @@ impl Camera {
                 return Err("Выберите размер до 4096 × 4096.".into());
             }
             let gpu = crate::system::string(&desc.Description);
-            let start = |compatible: bool| {
+            let start = |compatible: bool, asynchronous: bool| {
                 let mut encoder = Encoder(null_mut());
                 let mut status = crate::nv_status::Status::default();
                 let preset = if compatible { 4 } else { cfg.preset };
@@ -421,18 +435,24 @@ impl Camera {
                     if cfg.av1 { 2 } else { cfg.hevc as i32 },
                     vendor,
                     compatible as u32,
+                    asynchronous as u32,
                     &mut status,
                 );
                 (encoder, rc, status, preset)
             };
-            let (mut encoder, mut rc, mut status, mut preset) = start(false);
+            let request_async = cfg.async_nvenc && vendor == 0x10de;
+            let (mut encoder, mut rc, mut status, mut preset) = start(false, request_async);
+            if request_async && rc != 0 {
+                drop(encoder);
+                (encoder, rc, status, preset) = start(false, false);
+            }
             let compatible = status.retry(cfg.compatible_nvenc, vendor, rc);
             if compatible {
                 let primary = status.error(cfg, rc, &gpu, (w, h));
                 // The driver can retain the failed session. Release all its resources
                 // before making the only retry on the same D3D device and codec.
                 drop(encoder);
-                (encoder, rc, status, preset) = start(true);
+                (encoder, rc, status, preset) = start(true, false);
                 if rc != 0 {
                     let mut second = cfg.clone();
                     second.preset = preset;
@@ -447,6 +467,7 @@ impl Camera {
             }
             check(rc, "запуск")?;
 
+            let asynchronous = fb_async_enabled(encoder.0) != 0;
             Ok(Self {
                 input,
                 encoder,
@@ -464,6 +485,8 @@ impl Camera {
                 h: h as u16,
                 fps: cfg.fps,
                 refresh_unknown,
+                asynchronous,
+                queued: std::collections::VecDeque::with_capacity(if asynchronous { 4 } else { 0 }),
             })
         }
     }
@@ -493,6 +516,72 @@ impl Camera {
         }
         self.headers.config(self.hevc).map_err(|e| e.to_string())
     }
+    // A full asynchronous queue drops this submission instead of allowing an
+    // unbounded GPU allocation or blocking the capture clock.
+    pub fn submit(&mut self, job: FrameJob) -> Res<bool> {
+        debug_assert!(self.asynchronous);
+        let rc = unsafe { fb_async_submit(self.encoder.0, job.slot, job.force as i32) };
+        if rc == 1 {
+            return Ok(false);
+        }
+        check(rc, "асинхронная отправка")?;
+        self.queued.push_back((job, std::time::Instant::now()));
+        Ok(true)
+    }
+    pub fn poll(&mut self, wait: bool) -> Res<Option<(Sample, FrameJob)>> {
+        let Some((_, submitted)) = self.queued.front() else {
+            return Ok(None);
+        };
+        if submitted.elapsed() >= std::time::Duration::from_secs(3) {
+            return Err("NVENC: асинхронный кодировщик не отвечает. Отключите NVENC async.".into());
+        }
+        unsafe {
+            let mut p = null_mut();
+            let mut len = 0;
+            let rc = fb_async_read(
+                self.encoder.0,
+                if wait { 2000 } else { 0 },
+                &mut p,
+                &mut len,
+            );
+            if rc == 1 {
+                return if wait {
+                    Err("NVENC: ожидание асинхронного кадра истекло.".into())
+                } else {
+                    Ok(None)
+                };
+            }
+            check(rc, "асинхронное чтение")?;
+            let (job, _) = self.queued.pop_front().unwrap();
+            let decoded = self.decode(p, len, job.pts, job.force);
+            check(
+                fb_async_release(self.encoder.0),
+                "освобождение асинхронного кадра",
+            )?;
+            decoded.map(|sample| Some((sample, job)))
+        }
+    }
+    unsafe fn decode(&mut self, p: *mut u8, len: u32, pts: u64, force: bool) -> Res<Sample> {
+        if p.is_null() || len == 0 {
+            return Err("Кодировщик не выдал видеопоток.".into());
+        }
+        let buf = std::slice::from_raw_parts(p, len as usize);
+        let decoded = if let Some(av1) = &mut self.av1 {
+            av1.decode(buf)
+        } else {
+            self.headers.decode(buf, self.hevc)
+        };
+        let (key, bytes) = decoded.map_err(|e| e.to_string())?;
+        if force && !key {
+            return Err("Не удалось получить ключевой кадр.".into());
+        }
+        Ok(Sample {
+            pts,
+            track: 0,
+            key,
+            data: bytes,
+        })
+    }
     pub fn encode(&mut self, idx: u64, pts: u64, force: bool) -> Res<Sample> {
         unsafe {
             let mut p = null_mut();
@@ -501,26 +590,9 @@ impl Camera {
                 fb_encode(self.encoder.0, idx, force as i32, &mut p, &mut len),
                 "кодирование",
             )?;
-            if p.is_null() || len == 0 {
-                return Err("Кодировщик не выдал видеопоток.".into());
-            }
-            let buf = std::slice::from_raw_parts(p, len as usize);
-            let decoded = if let Some(av1) = &mut self.av1 {
-                av1.decode(buf)
-            } else {
-                self.headers.decode(buf, self.hevc)
-            };
+            let decoded = self.decode(p, len, pts, force);
             check(fb_release(self.encoder.0), "освобождение кадра")?;
-            let (key, bytes) = decoded.map_err(|e| e.to_string())?;
-            if force && !key {
-                return Err("Не удалось получить ключевой кадр.".into());
-            }
-            Ok(Sample {
-                pts,
-                track: 0,
-                key,
-                data: bytes,
-            })
+            decoded
         }
     }
 }

@@ -36,6 +36,7 @@ pub struct Settings {
     pub adaptive: crate::cadence::Adaptive,
     pub tracks_only: bool,
     pub compatible_nvenc: bool,
+    pub async_nvenc: bool,
     #[serde(skip)]
     pub game_exe: String,
     pub notify: bool,
@@ -167,6 +168,7 @@ impl Default for Settings {
             adaptive: Default::default(),
             tracks_only: false,
             compatible_nvenc: true,
+            async_nvenc: false,
             game_exe: String::new(),
             notify: true,
             startup: false,
@@ -410,6 +412,19 @@ pub fn parse_key(s: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn async_is_explicit_opt_in() {
+        let cfg: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.async_nvenc);
+        let mut cfg = cfg;
+        cfg.async_nvenc = true;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            serde_json::from_str::<Settings>(&saved)
+                .unwrap()
+                .async_nvenc
+        );
+    }
     #[test]
     fn hotkeys() {
         assert_eq!(parse_key("Alt+f8"), Some((1, 119)));

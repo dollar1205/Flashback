@@ -138,8 +138,7 @@ pub fn qpc() -> i64 {
         (count as i128 * 10_000_000 / freq.max(1) as i128) as i64
     }
 }
-// On-demand mic audition waits on the WASAPI capture endpoint. The A/V
-// mixer is already driven by the video clock and needs no extra wakeup.
+// On-demand mic audition waits on the WASAPI capture endpoint.
 struct MicEvent(std::os::windows::io::OwnedHandle);
 impl MicEvent {
     fn new() -> Res<Self> {
@@ -280,6 +279,7 @@ impl Source {
 struct Aac {
     m: IMFTransform,
     output: Option<(IMFSample, IMFMediaBuffer)>,
+    input_cache: Option<(IMFSample, IMFMediaBuffer)>,
     total: u64,
 }
 impl Aac {
@@ -311,6 +311,18 @@ impl Aac {
                 }
             }
             let info = m.GetOutputStreamInfo(0)?;
+            // Only reuse an input sample when the transform explicitly says
+            // it does not retain references after ProcessInput returns.
+            let mut input_info = MFT_INPUT_STREAM_INFO::default();
+            // Failure to query capabilities is not a failure to encode.
+            let reusable = m.GetInputStreamInfo(0, &mut input_info).is_ok();
+            let input_cache = if reusable
+                && input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 != 0
+            {
+                Some(Self::sample(4096)?)
+            } else {
+                None
+            };
             m.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             m.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
@@ -323,25 +335,39 @@ impl Aac {
                 } else {
                     None
                 },
+                input_cache,
                 total: 0,
             })
         }
     }
-    fn input(&self, pcm: &[i16], tick: u64) -> W<()> {
+    fn sample(len: u32) -> W<(IMFSample, IMFMediaBuffer)> {
         unsafe {
             let sample = MFCreateSample()?;
+            let buffer = MFCreateMemoryBuffer(len)?;
+            sample.AddBuffer(&buffer)?;
+            Ok((sample, buffer))
+        }
+    }
+    fn input(&self, pcm: &[i16], tick: u64) -> W<()> {
+        unsafe {
             let len = std::mem::size_of_val(pcm) as u32;
-            let mem = MFCreateMemoryBuffer(len)?;
+            let owned;
+            let (sample, mem) =
+                if let Some(cached) = self.input_cache.as_ref().filter(|_| len <= 4096) {
+                    cached
+                } else {
+                    owned = Self::sample(len)?;
+                    &owned
+                };
             let mut p = null_mut();
             mem.Lock(&mut p, None, None)?;
             std::ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), p, len as usize);
             mem.Unlock()?;
             mem.SetCurrentLength(len)?;
-            sample.AddBuffer(&mem)?;
             let time = |n: u64| (n * 10_000_000 / HZ) as i64;
             sample.SetSampleTime(time(tick))?;
             sample.SetSampleDuration(time(tick + 1024) - time(tick))?;
-            self.m.ProcessInput(0, &sample, 0)
+            self.m.ProcessInput(0, sample, 0)
         }
     }
     fn read(&mut self, track: usize, out: &mut Vec<Sample>) -> W<()> {
@@ -479,9 +505,6 @@ impl Mixer {
         // Exclude the muted interval even for WASAPI packets that arrive late.
         self.mic_silent_until = now;
         self.mic.reset();
-    }
-    pub fn caught_up(&self, until: u64) -> bool {
-        self.aac.iter().all(|a| a.total >= until)
     }
     pub fn toggle_mute(&mut self, now: u64) -> bool {
         self.clear_mic(now);

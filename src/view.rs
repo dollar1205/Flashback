@@ -2179,14 +2179,13 @@ impl Canvas<'_> {
             MUTED,
             "Краткие изменения между кадрами могут пропускаться, как при обычной записи.",
         );
-        self.txt(
+        self.toggle(
+            21,
             26,
-            436,
-            690,
-            13,
-            false,
-            MUTED,
-            "В играх и при записи на диск ограничения адаптации не действуют.",
+            431,
+            692,
+            "NVENC async · эксперимент (+4 GPU-текстуры)",
+            c.async_nvenc,
         );
     }
     fn diagnostic_page(&mut self, m: Mode, bytes: usize) {
@@ -2207,7 +2206,7 @@ impl Canvas<'_> {
         let eco = r.eco;
         let motion = r.motion;
         let pending_nv = r.nvidia.is_some() && display.nvenc.is_none();
-        let encode = r.encode_us.map(|(mean, _)| mean as f64 / 1000.);
+        let encode = r.encode_us.map(|(mean, _, _, _)| mean as f64 / 1000.);
         let overload = encode.is_some_and(|v| v * r.target_fps as f64 >= 1000.);
         let cells = [
             ("CPU процесса", value(display.cpu, "%"), false),
@@ -2237,7 +2236,16 @@ impl Canvas<'_> {
             ("Сэкономлено кадров", count(r.held), false),
             ("Пропуски по таймеру", count(r.missed), r.missed > 0),
             ("Повторы изображения", count(r.repeated), false),
-            ("Кодирование кадра", value(encode, "мс"), overload),
+            (
+                "Кодирование · среднее / P99",
+                r.encode_us.map_or_else(
+                    || "—".into(),
+                    |(mean, _, _, p99)| {
+                        format!("{:.1} / {:.1} мс", mean as f64 / 1000., p99 as f64 / 1000.)
+                    },
+                ),
+                overload,
+            ),
             (
                 "В буфере",
                 if m.buffer {

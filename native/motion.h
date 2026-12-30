@@ -48,14 +48,14 @@ static int motion_init(Motion *m,ID3D11Device *d,ID3D11Texture2D *target) {
     HR(ID3D11Device_CreateBuffer(d,&b,NULL,&m->readback));
     return 0;
 }
-// -1: unknown/busy (encode normally); -2: no new result.
+// -1: unavailable/initializing; -2: no result; -4: readback busy.
 // GPU commands are ordered in the existing immediate context.
 static int motion_tick(Motion *m,ID3D11DeviceContext *c,int fresh,int blocking) {
     int score=-2;
     if(m->pending){
         D3D11_MAPPED_SUBRESOURCE map;
         HRESULT rc=ID3D11DeviceContext_Map(c,(ID3D11Resource*)m->readback,0,D3D11_MAP_READ,blocking?0:D3D11_MAP_FLAG_DO_NOT_WAIT,&map);
-        if(rc==DXGI_ERROR_WAS_STILL_DRAWING)return -1;
+        if(rc==DXGI_ERROR_WAS_STILL_DRAWING)return -4;
         if(FAILED(rc))return -3;
         score=0;const uint32_t *p=map.pData;
         for(unsigned i=0;i<240;i++)score+=(int)p[i];
@@ -75,8 +75,9 @@ static int motion_tick(Motion *m,ID3D11DeviceContext *c,int fresh,int blocking) 
         ID3D11DeviceContext_CSSetShader(c,NULL,NULL,0);
         ID3D11DeviceContext_CopyResource(c,(ID3D11Resource*)m->readback,(ID3D11Resource*)m->counts);
         m->pending=1;
-        // Submit the small dispatch even when the encoder itself is skipped.
-        ID3D11DeviceContext_Flush(c);
+        // Normal capture submits at least 30 pictures/sec. Let the driver
+        // batch GPU commands; only the blocking WARP test explicitly flushes.
+        if(blocking)ID3D11DeviceContext_Flush(c);
         if(!m->initialized)score=-1;
     }
     return score;

@@ -1286,6 +1286,7 @@ impl App {
                     18 => &mut c.tracks_only,
                     19 => &mut c.eco_buffer,
                     20 => &mut c.adaptive.gpu,
+                    21 => &mut c.async_nvenc,
                     11 => &mut c.detect_games,
                     12 => &mut c.idle_pause,
                     13 => &mut c.games.get_mut(p.game).ok_or("Выберите игру.")?.arm,

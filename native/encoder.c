@@ -18,6 +18,13 @@ int hw_open(Hardware**,ID3D11Device*,ID3D11Texture2D*,unsigned,unsigned,unsigned
 void hw_close(Hardware*);
 void hw_release(Hardware*);
 int hw_encode(Hardware*,uint64_t,int,uint8_t**,uint32_t*);
+#define ASYNC_SLOTS 4
+typedef struct {
+    ID3D11Texture2D *texture;
+    void *registered,*mapped,*bitstream;
+    HANDLE event;
+    unsigned registered_event,submitted,ready,locked;
+} AsyncSlot;
 typedef struct {
     Hardware *hw;
     HMODULE library;
@@ -37,6 +44,8 @@ typedef struct {
     uint32_t pictures;
     Motion motion;
     int motion_failed;
+    unsigned async_mode,head,count;
+    AsyncSlot slots[ASYNC_SLOTS];
 } Engine;
 
 #define NV(call) do { NVENCSTATUS status_=e->fn.call; if(status_!=NV_ENC_SUCCESS)return (int)status_; }while(0)
@@ -44,11 +53,36 @@ void fb_close(Engine *e){
     if(!e)return;
     if(e->hw)hw_close(e->hw);
     if(e->session){
+        int complete=1;
+        if(e->async_mode){
+            for(unsigned i=0;i<ASYNC_SLOTS;i++){
+                AsyncSlot *s=&e->slots[i];
+                if(s->submitted&&!s->ready&&WaitForSingleObject(s->event,2000)!=WAIT_OBJECT_0){complete=0;break;}
+            }
+            if(complete){
+                for(unsigned i=0;i<ASYNC_SLOTS;i++){
+                    AsyncSlot *s=&e->slots[i];
+                    if(s->locked)e->fn.nvEncUnlockBitstream(e->session,s->bitstream);
+                    if(s->mapped)e->fn.nvEncUnmapInputResource(e->session,s->mapped);
+                    if(s->registered)e->fn.nvEncUnregisterResource(e->session,s->registered);
+                    if(s->bitstream)e->fn.nvEncDestroyBitstreamBuffer(e->session,s->bitstream);
+                    if(s->registered_event){
+                        NV_ENC_EVENT_PARAMS ev={0};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=s->event;
+                        e->fn.nvEncUnregisterAsyncEvent(e->session,&ev);
+                    }
+                }
+            }
+        }
         if(e->locked)e->fn.nvEncUnlockBitstream(e->session,e->bitstream);
         if(e->mapped)e->fn.nvEncUnmapInputResource(e->session,e->mapped);
         if(e->registered)e->fn.nvEncUnregisterResource(e->session,e->registered);
         if(e->bitstream)e->fn.nvEncDestroyBitstreamBuffer(e->session,e->bitstream);
         e->fn.nvEncDestroyEncoder(e->session);
+    }
+    for(unsigned i=0;i<ASYNC_SLOTS;i++){
+        AsyncSlot *s=&e->slots[i];
+        if(s->event)CloseHandle(s->event);
+        DROP(s->texture);
     }
     if(e->library)FreeLibrary(e->library);
     if(e->ctx)ID3D11DeviceContext_ClearState(e->ctx);
@@ -58,7 +92,7 @@ void fb_close(Engine *e){
     free(e);
 }
 typedef NVENCSTATUS (NVENCAPI *CreateApi)(NV_ENCODE_API_FUNCTION_LIST *);
-int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps,unsigned bitrate,unsigned profile,unsigned gop,int hevc,unsigned vendor,unsigned compatible,FbNvStatus *diag){
+int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps,unsigned bitrate,unsigned profile,unsigned gop,int hevc,unsigned vendor,unsigned compatible,unsigned async_requested,FbNvStatus *diag){
     Engine *e=calloc(1,sizeof(*e));
     *out=e;
     if(!e)return -1;
@@ -130,12 +164,37 @@ int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps
     init.tuningInfo=tuning;
     init.encodeWidth=init.darWidth=init.maxEncodeWidth=w;
     init.encodeHeight=init.darHeight=init.maxEncodeHeight=h;
+    if(async_requested && e->fn.nvEncGetEncodeCaps && e->fn.nvEncRegisterAsyncEvent && e->fn.nvEncUnregisterAsyncEvent){
+        NV_ENC_CAPS_PARAM caps={0};caps.version=NV_ENC_CAPS_PARAM_VER;caps.capsToQuery=NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
+        int available=0;
+        if(e->fn.nvEncGetEncodeCaps(e->session,codec,&caps,&available)==NV_ENC_SUCCESS&&available){
+            init.enableEncodeAsync=1;e->async_mode=1;
+        }
+    }
     init.frameRateNum=fps;init.frameRateDen=1;init.enablePTD=1;init.encodeConfig=cfg;
 #define START_NV(where,call) do { \
     NVENCSTATUS st_=fb_nv_result(&e->fn,e->session,diag,where,e->fn.call); \
     if(st_!=NV_ENC_SUCCESS)return (int)st_; \
 } while(0)
     START_NV(FB_NV_INIT,nvEncInitializeEncoder(e->session,&init));
+    if(e->async_mode){
+        // The capture scratch texture stays independent of four in-flight
+        // input textures. No CPU readback or allocation in the frame path.
+        for(unsigned i=0;i<ASYNC_SLOTS;i++){
+            AsyncSlot *s=&e->slots[i];
+            HR(ID3D11Device_CreateTexture2D(device,&td,NULL,&s->texture));
+            NV_ENC_REGISTER_RESOURCE rr={0};rr.version=NV_ENC_REGISTER_RESOURCE_VER;
+            rr.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;rr.width=w;rr.height=h;
+            rr.resourceToRegister=s->texture;rr.bufferFormat=NV_ENC_BUFFER_FORMAT_ARGB;rr.bufferUsage=NV_ENC_INPUT_IMAGE;
+            START_NV(FB_NV_REGISTER,nvEncRegisterResource(e->session,&rr));s->registered=rr.registeredResource;
+            NV_ENC_CREATE_BITSTREAM_BUFFER bs={0};bs.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+            START_NV(FB_NV_OUTPUT,nvEncCreateBitstreamBuffer(e->session,&bs));s->bitstream=bs.bitstreamBuffer;
+            s->event=CreateEventW(NULL,FALSE,FALSE,NULL);if(!s->event)return -6;
+            NV_ENC_EVENT_PARAMS ev={0};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=s->event;
+            START_NV(FB_NV_OUTPUT,nvEncRegisterAsyncEvent(e->session,&ev));s->registered_event=1;
+        }
+        return 0;
+    }
     NV_ENC_REGISTER_RESOURCE rr={0};
     rr.version=NV_ENC_REGISTER_RESOURCE_VER;rr.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
     rr.width=w;rr.height=h;rr.resourceToRegister=e->target;rr.bufferFormat=NV_ENC_BUFFER_FORMAT_ARGB;rr.bufferUsage=NV_ENC_INPUT_IMAGE;
@@ -297,5 +356,55 @@ int fb_release(Engine *e){
     if(e->hw){hw_release(e->hw);return 0;}
     NV(nvEncUnlockBitstream(e->session,e->bitstream));e->locked=0;
     NV(nvEncUnmapInputResource(e->session,e->mapped));e->mapped=NULL;
+    return 0;
+}
+
+// The capture thread owns DXGI and NVENC to avoid concurrent access to the
+// D3D11 immediate context. Completion events are polled without waiting in the
+// regular frame loop; explicit clip/record boundaries drain the FIFO.
+int fb_async_enabled(Engine *e){return e->async_mode!=0;}
+int fb_async_submit(Engine *e,uint64_t index,int force){
+    if(!e->async_mode)return -2200;
+    if(e->count==ASYNC_SLOTS)return 1;
+    AsyncSlot *s=&e->slots[(e->head+e->count)%ASYNC_SLOTS];
+    ID3D11DeviceContext_CopyResource(e->ctx,(ID3D11Resource*)s->texture,(ID3D11Resource*)e->target);
+    NV_ENC_MAP_INPUT_RESOURCE map={0};map.version=NV_ENC_MAP_INPUT_RESOURCE_VER;map.registeredResource=s->registered;
+    NVENCSTATUS r=e->fn.nvEncMapInputResource(e->session,&map);
+    if(r!=NV_ENC_SUCCESS)return -2200-r;
+    s->mapped=map.mappedResource;
+    NV_ENC_PIC_PARAMS p={0};p.version=NV_ENC_PIC_PARAMS_VER;
+    p.inputBuffer=s->mapped;p.inputWidth=e->w;p.inputHeight=e->h;p.bufferFmt=map.mappedBufferFmt;
+    p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;p.outputBitstream=s->bitstream;p.inputTimeStamp=index;
+    p.frameIdx=e->pictures;p.completionEvent=s->event;
+    if(force)p.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    r=e->fn.nvEncEncodePicture(e->session,&p);
+    if(r!=NV_ENC_SUCCESS&&r!=NV_ENC_ERR_NEED_MORE_INPUT){
+        e->fn.nvEncUnmapInputResource(e->session,s->mapped);s->mapped=NULL;
+        if(r==NV_ENC_ERR_ENCODER_BUSY)return 1;
+        return -2200-r;
+    }
+    e->pictures++;s->submitted=1;s->ready=0;e->count++;return 0;
+}
+int fb_async_read(Engine *e,unsigned wait,uint8_t **data,uint32_t *len){
+    if(!e->count)return 1;
+    AsyncSlot *s=&e->slots[e->head];
+    if(!s->ready){
+        DWORD r=WaitForSingleObject(s->event,wait);
+        if(r==WAIT_TIMEOUT)return 1;
+        if(r!=WAIT_OBJECT_0)return -2201;
+        s->ready=1;
+    }
+    NV_ENC_LOCK_BITSTREAM bs={0};bs.version=NV_ENC_LOCK_BITSTREAM_VER;
+    bs.outputBitstream=s->bitstream;bs.doNotWait=1;
+    NVENCSTATUS r=e->fn.nvEncLockBitstream(e->session,&bs);
+    if(r==NV_ENC_ERR_LOCK_BUSY)return 1;
+    if(r!=NV_ENC_SUCCESS)return -2200-r;
+    s->locked=1;*data=bs.bitstreamBufferPtr;*len=bs.bitstreamSizeInBytes;return 0;
+}
+int fb_async_release(Engine *e){
+    AsyncSlot *s=&e->slots[e->head];
+    NV(nvEncUnlockBitstream(e->session,s->bitstream));s->locked=0;
+    NV(nvEncUnmapInputResource(e->session,s->mapped));s->mapped=NULL;
+    s->ready=s->submitted=0;e->head=(e->head+1)%ASYNC_SLOTS;e->count--;
     return 0;
 }

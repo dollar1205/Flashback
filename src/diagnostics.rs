@@ -20,7 +20,7 @@ pub struct Report {
     pub repeated: u64,
     pub elapsed: u64,
     pub vram: Option<u64>,
-    pub encode_us: Option<(u64, u64)>,
+    pub encode_us: Option<(u64, u64, u64, u64)>,
     pub save_ms: Option<u64>,
     pub history_ms: u64,
     pub tracks: usize,
@@ -44,21 +44,46 @@ impl Telemetry {
         self.report.lock().unwrap().clone()
     }
 }
-#[derive(Default)]
 pub struct Window {
     pub n: u64,
     total: u64,
     max: u64,
+    samples: [u64; 512],
+}
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            n: 0,
+            total: 0,
+            max: 0,
+            samples: [0; 512],
+        }
+    }
 }
 impl Window {
     pub fn push(&mut self, us: u64) {
+        self.samples[self.n as usize % 512] = us;
         self.n += 1;
         self.total += us;
         self.max = self.max.max(us);
     }
-    pub fn take(&mut self) -> Option<(u64, u64)> {
-        let stats = std::mem::take(self);
-        (stats.n != 0).then(|| (stats.total / stats.n, stats.max))
+    pub fn take(&mut self) -> Option<(u64, u64, u64, u64)> {
+        if self.n == 0 {
+            return None;
+        }
+        let count = self.n.min(512) as usize;
+        self.samples[..count].sort_unstable();
+        let percentile = |p: usize| self.samples[(count * p).div_ceil(100) - 1];
+        let result = (
+            self.total / self.n,
+            self.max,
+            percentile(95),
+            percentile(99),
+        );
+        self.n = 0;
+        self.total = 0;
+        self.max = 0;
+        Some(result)
     }
 }
 #[derive(Default)]
@@ -150,7 +175,7 @@ mod tests {
         let mut w = Window::default();
         w.push(23);
         w.push(27);
-        assert_eq!(w.take(), Some((25, 27)));
+        assert_eq!(w.take(), Some((25, 27, 27, 27)));
         assert_eq!(w.take(), None);
         let t = Telemetry::default();
         assert!(!t.watching.load(Relaxed));

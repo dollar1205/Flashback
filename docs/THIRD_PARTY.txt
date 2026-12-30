@@ -1,4 +1,4 @@
-﻿Flashback 0.5.1  |  Third-party notices
+﻿Flashback 0.6.0  |  Third-party notices
 
 ------------------------------------------------------------------------
 NVIDIA nv-codec-headers n12.1.14.0

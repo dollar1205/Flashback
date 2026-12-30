@@ -5,13 +5,15 @@ use crate::{
     container::Writer,
     mp4::Format,
     ring::{Ring, Sample, HZ},
-    video::Camera,
+    video::{Camera, FrameJob},
 };
 use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
+        mpsc::{
+            channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError,
+        },
         Arc,
     },
     thread::{self, JoinHandle},
@@ -327,9 +329,169 @@ impl Drop for Runtime {
         }
     }
 }
+// Keep WASAPI and AAC on a single independent COM worker. The queue contains
+// compressed packets only; it is bounded independently of the replay history.
+// No worker or COM/MF startup when audio tracks are disabled.
+enum AudioCmd {
+    Mute(u64),
+    Mix([u32; 3], crate::voice::VoiceSettings, u64),
+    Finish(u64),
+    Abort,
+}
+struct AudioWorker {
+    control: Option<Sender<AudioCmd>>,
+    output: Receiver<Sample>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+    progress: Vec<u64>,
+}
+impl AudioWorker {
+    fn open(cfg: &Settings, pid: Option<u32>) -> Result<(Self, Vec<String>, Instant), String> {
+        let (packets, output) = sync_channel(if cfg.tracks() == 0 { 0 } else { 512 });
+        if cfg.tracks() == 0 {
+            return Ok((
+                Self {
+                    control: None,
+                    output,
+                    thread: None,
+                    progress: vec![],
+                },
+                vec![],
+                Instant::now(),
+            ));
+        }
+        let (control, commands) = channel();
+        let (ready, result) = sync_channel(1);
+        let cfg = cfg.clone();
+        let thread = thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || {
+                let init = (|| -> Result<_, String> {
+                    let runtime = Runtime::new(true)?;
+                    let mut mixer = Mixer::open(&cfg, pid)?;
+                    mixer.start()?;
+                    if cfg.start_muted {
+                        mixer.toggle_mute(0);
+                    }
+                    Ok((runtime, mixer, Instant::now()))
+                })();
+                let (_runtime, mut mixer, epoch) = match init {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = ready.send(Err(e.clone()));
+                        return Err(e);
+                    }
+                };
+                if ready.send(Ok((mixer.labels.clone(), epoch))).is_err() {
+                    return Ok(());
+                }
+                let now = || (epoch.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64;
+                let mut deadline = epoch;
+                fn send(
+                    mixer: &mut Mixer,
+                    packets: &SyncSender<Sample>,
+                    now: u64,
+                    finish: bool,
+                ) -> Result<(), String> {
+                    for sample in mixer.pump(now, finish)? {
+                        packets.try_send(sample).map_err(|_| {
+                            "Очередь аудио переполнена: видеопоток не успевает принимать звук."
+                                .to_owned()
+                        })?;
+                    }
+                    Ok(())
+                }
+                // Commands wake the worker immediately; audio uses a fixed 10 ms
+                // deadline rather than a poll per video frame (30–360 FPS).
+                loop {
+                    match commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(AudioCmd::Abort) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                        Ok(AudioCmd::Finish(end)) => return send(&mut mixer, &packets, end, true),
+                        Ok(AudioCmd::Mute(at)) => {
+                            mixer.toggle_mute(at);
+                        }
+                        Ok(AudioCmd::Mix(g, v, at)) => mixer.configure(g, v, at),
+                        Err(RecvTimeoutError::Timeout) => {
+                            send(&mut mixer, &packets, now(), false)?;
+                            deadline = Instant::now() + Duration::from_millis(10);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let initial = result
+            .recv()
+            .map_err(|_| "Поток звука не запустился.".to_owned())
+            .and_then(|v| v);
+        match initial {
+            Ok((labels, epoch)) => Ok((
+                Self {
+                    control: Some(control),
+                    output,
+                    thread: Some(thread),
+                    progress: vec![0; labels.len()],
+                },
+                labels,
+                epoch,
+            )),
+            Err(e) => {
+                let _ = thread.join();
+                Err(e)
+            }
+        }
+    }
+    fn command(&self, cmd: AudioCmd) -> Result<(), String> {
+        self.control.as_ref().map_or(Ok(()), |tx| {
+            tx.send(cmd).map_err(|_| "Поток звука завершён.".into())
+        })
+    }
+    fn drain(&mut self, mut emit: impl FnMut(Sample) -> Result<(), String>) -> Result<(), String> {
+        loop {
+            match self.output.try_recv() {
+                Ok(p) => {
+                    let track = p.track - 1;
+                    let end = p.pts + 1024;
+                    emit(p)?;
+                    self.progress[track] = end;
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    return if let Some(t) = self.thread.take() {
+                        t.join()
+                            .map_err(|_| "Ошибка потока звука.".to_owned())?
+                            .and(Err("Поток звука завершён.".into()))
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+        }
+    }
+    fn caught_up(&self, until: u64) -> bool {
+        self.progress.iter().all(|&end| end >= until)
+    }
+    fn finish(&mut self, now: u64) -> Result<(), String> {
+        if let Some(t) = self.thread.take() {
+            let _ = self.command(AudioCmd::Finish(now));
+            self.control = None;
+            t.join()
+                .map_err(|_| "Ошибка завершения звука.".to_owned())??;
+        }
+        Ok(())
+    }
+}
+impl Drop for AudioWorker {
+    fn drop(&mut self) {
+        let _ = self.command(AudioCmd::Abort);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
 struct Sink<'a> {
     ring: Option<Ring>,
     disk: Option<Disk>,
+    disk_failed: bool,
     pending: Option<Pending>,
     pipe: &'a Pipe,
     counts: Option<[u64; 3]>,
@@ -357,7 +519,12 @@ impl Sink<'_> {
             if self.ring.is_none() {
                 return send(p);
             }
-            send(p.clone())?;
+            if let Err(e) = send(p.clone()) {
+                // A slow/failing disk must not erase the independent replay history.
+                self.disk = None;
+                self.disk_failed = true;
+                self.pipe.err(e);
+            }
         }
         if let Some(r) = &mut self.ring {
             r.push(p);
@@ -375,20 +542,30 @@ fn capture(
 ) -> Result<(), String> {
     *pipe.telemetry.report.lock().unwrap() = Default::default();
     cfg.validate()?;
-    let runtime = Runtime::new(cfg.tracks() != 0)?;
+    let runtime = Runtime::new(false)?;
     let mut cam = Camera::start(&cfg)?;
     cfg.fps = cam.fps;
+    if cfg.async_nvenc && cam.vendor == 0x10de && !cam.asynchronous {
+        pipe.info("NVENC async недоступен. Используется обычное аппаратное кодирование.");
+    }
     if cam.refresh_unknown {
         pipe.info("Частота монитора недоступна. Используется 60 FPS.");
     }
-    let mut mixer = Mixer::open(&cfg, cam.audio_pid)?;
+    let start = Instant::now();
+    while !cam.grab(0, false)? {
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("Нет кадров. Проверьте, что окно открыто и захват разрешён.".into());
+        }
+        runtime.wait(Duration::from_millis(10));
+    }
+    let (mut audio, labels, epoch) = AudioWorker::open(&cfg, cam.audio_pid)?;
     let fmt = Format {
         w: cam.w,
         h: cam.h,
         fps: cfg.fps,
         hevc: cfg.hevc,
         av1: cfg.av1,
-        audio: mixer.labels.clone(),
+        audio: labels,
         kbps: cfg.audio_kbps,
     };
     {
@@ -413,6 +590,8 @@ fn capture(
             cam.preset,
             if cam.compatible {
                 "   ·   совместимый режим"
+            } else if cam.asynchronous {
+                "   ·   async"
             } else {
                 ""
             }
@@ -427,28 +606,20 @@ fn capture(
     let mut sink = Sink {
         ring: buffer.then(make),
         disk: None,
+        disk_failed: false,
         pending: None,
         counts: pipe.metrics.then_some([0; 3]),
         pipe,
     };
-    let start = Instant::now();
-    while !cam.grab(0, false)? {
-        if start.elapsed() > Duration::from_secs(5) {
-            return Err("Нет кадров. Проверьте, что окно открыто и захват разрешён.".into());
-        }
-        runtime.wait(Duration::from_millis(10));
-    }
-    mixer.start()?;
-    if cfg.start_muted {
-        mode.muted = mixer.toggle_mute(0);
-    }
-    let epoch = Instant::now();
+    mode.muted = cfg.start_muted && cfg.sound[2] != "off";
     let fps = cfg.fps as u64;
     let mut rate = Cadence::new(fps, cfg.gop);
     let mut enabled = cfg.eco_buffer;
     let mut adaptive = cfg.adaptive;
     let mut motion = crate::cadence::Motion::default();
     let mut analyzing = false;
+    let mut analysis_clock = crate::cadence::AnalysisClock::default();
+    let mut presentation = crate::cadence::Presentation::default();
     let mut game = cfg.game_window != 0;
     let mut force = true;
     let mut encoded = 0u64;
@@ -457,11 +628,64 @@ fn capture(
     let mut cleanup = fps * 10;
     let mut window = crate::diagnostics::Window::default();
     let mut closing: Option<(Disk, u64)> = None;
+    macro_rules! deliver {
+        ($v:ident, $job:ident) => {{
+            if let Some(t) = $job.timer { window.push(t.elapsed().as_micros() as u64); }
+                if !$job.fresh && encoded > 0 {
+                    repeated += 1;
+                }
+                if $v.key {
+                    rate.keyframe($job.slot);
+                }
+                if mode.record && sink.disk.is_none() && !sink.disk_failed {
+                    match disk_start(
+                        pipe,
+                        filename(&cfg, false),
+                        cfg.organize,
+                        fmt.clone(),
+                        cam.codec_config()?,
+                        files,
+                    ) {
+                        Ok(disk) => sink.disk = Some(disk),
+                        Err(e) if sink.ring.is_some() => {
+                            sink.disk_failed = true;
+                            pipe.err(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                sink.emit($v)?;
+                if std::mem::take(&mut sink.disk_failed) {
+                    mode.record = false;
+                    pipe.send(Notice::State(mode));
+                }
+                encoded += 1;
+                if encoded == 1 {
+                    pipe.send(Notice::State(mode));
+                    if cam.compatible {
+                        pipe.info("NVENC отклонил пресет. Захват запущен в совместимом режиме P4.");
+                    }
+                }
+        }};
+    }
     let result = (|| -> Result<(), String> {
         loop {
             let elapsed = epoch.elapsed().as_nanos() as u64;
             let now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
+            while let Some((v, job)) = cam.poll(false)? {
+                deliver!(v, job);
+            }
             for cmd in rx.try_iter() {
+                // Pending video belongs to the old recording state. Drain it
+                // before changing history, choosing a clip, or stopping.
+                if matches!(
+                    &cmd,
+                    Cmd::Replay | Cmd::Record | Cmd::Clip(_) | Cmd::Quit | Cmd::Suspend
+                ) {
+                    while let Some((v, job)) = cam.poll(true)? {
+                        deliver!(v, job);
+                    }
+                }
                 let old = mode;
                 match cmd {
                     Cmd::Suspend | Cmd::Quit => return Ok(()),
@@ -521,9 +745,10 @@ fn capture(
                             pipe.info("Сначала выберите микрофон в настройках.");
                             continue;
                         }
-                        mode.muted = mixer.toggle_mute(now);
+                        audio.command(AudioCmd::Mute(now))?;
+                        mode.muted = !mode.muted;
                     }
-                    Cmd::Mix(g, mic) => mixer.configure(g, mic, now),
+                    Cmd::Mix(g, mic) => audio.command(AudioCmd::Mix(g, mic, now))?,
                 }
                 if !mode.active() {
                     return Ok(());
@@ -532,6 +757,8 @@ fn capture(
                     pipe.send(Notice::State(mode))
                 }
             }
+            let elapsed = epoch.elapsed().as_nanos() as u64;
+            let now = (elapsed as u128 * HZ as u128 / 1_000_000_000) as u64;
             let eco = economical(enabled, mode.buffer, mode.record, game);
             let arrival = rate.next.max(elapsed * fps / 1_000_000_000);
             // The high-resolution session clock paces every slot. Never
@@ -541,6 +768,7 @@ fn capture(
             let analyzing_now = eco && adaptive.gpu;
             if analyzing && !analyzing_now {
                 cam.motion(false, false);
+                analysis_clock = Default::default();
             }
             if !eco {
                 motion = Default::default();
@@ -548,7 +776,12 @@ fn capture(
             analyzing = analyzing_now;
             let target = if eco {
                 let score = if analyzing {
-                    cam.motion(fresh, true)
+                    let dispatch = analysis_clock.dispatch(fresh, frame, fps);
+                    let score = cam.motion(dispatch, true);
+                    if score == -4 && dispatch {
+                        analysis_clock.retry();
+                    }
+                    score
                 } else {
                     -1
                 };
@@ -559,47 +792,49 @@ fn capture(
             let submit = rate.decide(arrival, frame, target, force, eco);
             let watching = pipe.telemetry.watching.load(Relaxed);
             if submit != Submit::Hold {
-                let pts = frame * HZ / fps;
-                let timer = watching.then(Instant::now);
-                // Keep hardware timestamps on the presentation clock, including
-                // unsubmitted slots. NVENC numbers pictures separately.
-                let v = cam.encode(frame, pts, submit == Submit::Key)?;
-                if let Some(t) = timer {
-                    window.push(t.elapsed().as_micros() as u64);
-                }
-                if !fresh && encoded > 0 {
-                    repeated += 1;
-                }
-                if v.key {
-                    rate.keyframe(frame);
-                }
-                if mode.record && sink.disk.is_none() {
-                    sink.disk = Some(disk_start(
-                        pipe,
-                        filename(&cfg, false),
-                        cfg.organize,
-                        fmt.clone(),
-                        cam.codec_config()?,
-                        files,
-                    )?);
-                }
-                sink.emit(v)?;
-                encoded += 1;
-                if encoded == 1 {
-                    pipe.send(Notice::State(mode));
-                    if cam.compatible {
-                        pipe.info("NVENC отклонил пресет. Захват запущен в совместимом режиме P4.");
+                let pts = presentation.pts(frame, fps, target, eco, HZ);
+                let job = FrameJob {
+                    slot: frame,
+                    pts,
+                    force: submit == Submit::Key,
+                    fresh,
+                    timer: watching.then(Instant::now),
+                };
+                if cam.asynchronous {
+                    let is_key = job.force;
+                    if cam.submit(job)? {
+                        if is_key {
+                            rate.keyframe(frame);
+                        }
+                        force = false;
+                    } else {
+                        // Bounded queue full or driver busy. Report the missed
+                        // presentation and retry a requested IDR next tick.
+                        rate.missed += 1;
+                        force |= is_key;
                     }
+                    while let Some((v, job)) = cam.poll(false)? {
+                        deliver!(v, job);
+                    }
+                } else {
+                    let v = cam.encode(frame, pts, job.force)?;
+                    deliver!(v, job);
+                    force = false;
                 }
             }
             // WASAPI and queued clip writes always advance, including on Hold.
-            for a in mixer.pump(now, false)? {
+            audio.drain(|a| {
                 if let Some((disk, end)) = &closing {
-                    if a.pts < *end {
-                        let _ = disk.tx.try_send(a.clone());
+                    if a.pts < *end && disk.tx.try_send(a.clone()).is_err() {
+                        pipe.err("Не удалось записать конец аудиодорожки.");
+                        closing = None;
                     }
                 }
-                sink.emit(a)?
+                sink.emit(a)
+            })?;
+            if std::mem::take(&mut sink.disk_failed) {
+                mode.record = false;
+                pipe.send(Notice::State(mode));
             }
             if closing
                 .as_ref()
@@ -610,7 +845,7 @@ fn capture(
             if sink
                 .pending
                 .as_ref()
-                .is_some_and(|p| mixer.caught_up(p.until) || now >= p.until + HZ / 4)
+                .is_some_and(|p| audio.caught_up(p.until) || now >= p.until + HZ / 4)
             {
                 sink.pending.take().unwrap().write(pipe, &fmt, files);
             }
@@ -618,7 +853,6 @@ fn capture(
                 cleanup = rate.next + fps * 10;
                 files.retain(|t| !t.is_finished())
             }
-            force = false;
             if watching && (last_report == 0 || now >= last_report + HZ / 2) {
                 let vram = cam.video_memory();
                 if let Ok(mut r) = pipe.telemetry.report.try_lock() {
@@ -659,15 +893,20 @@ fn capture(
             r.encode_us = window.take();
         }
     }
-    if let Ok(packets) = mixer.pump(now, true) {
-        for a in packets {
-            if let Some((disk, end)) = &closing {
-                if a.pts < *end {
-                    let _ = disk.tx.try_send(a.clone());
-                }
+    if let Err(e) = audio.finish(now) {
+        pipe.err(e);
+    }
+    if let Err(e) = audio.drain(|a| {
+        if let Some((disk, end)) = &closing {
+            if a.pts < *end {
+                disk.tx
+                    .try_send(a.clone())
+                    .map_err(|_| "Не удалось записать конец аудиодорожки.".to_owned())?;
             }
-            let _ = sink.emit(a);
         }
+        sink.emit(a)
+    }) {
+        pipe.err(e);
     }
     if let Some(clip) = sink.pending.take() {
         clip.write(pipe, &fmt, files);
