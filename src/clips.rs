@@ -153,7 +153,7 @@ pub fn scan(path: &Path, stop: impl Fn() -> bool) -> Result<Vec<Item>, String> {
                 continue;
             }
             let n = name.to_lowercase();
-            let partial = n.ends_with(".mkv.partial");
+            let partial = n.ends_with(".mkv.partial") || n.ends_with(".fmp4.partial");
             if !(partial || n.ends_with(".mp4") || n.ends_with(".mkv")) {
                 continue;
             }

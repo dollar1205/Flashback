@@ -234,7 +234,10 @@ fn iso(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
                 let b = block(r, 48)?;
                 check(&b[4..8] == b"mvhd" && num(&b[28..32]) == HZ)?;
                 t.length = num(&b[32..40]);
-                return Ok(t);
+                if t.length != 0 {
+                    return Ok(t);
+                }
+                r.seek(SeekFrom::Current(-48))?;
             }
             break block(r, n - 8)?;
         }
@@ -327,6 +330,72 @@ fn iso(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
             }
         }
     }
+    if atom(&moov, b"mvex").is_ok() {
+        loop {
+            let p = r.stream_position()?;
+            if size.saturating_sub(p) < 16 {
+                break;
+            }
+            let h = block(r, 8)?;
+            let n = num(&h[..4]);
+            if n + 8 > size - p {
+                break;
+            }
+            check(&h[4..] == b"moof" && (8..=1048576).contains(&n))?;
+            let moof = block(r, n - 8)?;
+            let h = block(r, 8)?;
+            let payload = num(&h[..4]);
+            if n + payload > size - p {
+                break;
+            }
+            check(&h[4..] == b"mdat" && payload >= 8)?;
+            let end = p + n + payload;
+            for traf in atoms(&moof, b"traf")? {
+                let head = atom(traf, b"tfhd")?;
+                let clock = atom(traf, b"tfdt")?;
+                let run = atom(traf, b"trun")?;
+                check(
+                    head.len() == 8
+                        && num(&head[..4]) == 0x20000
+                        && clock.len() == 12
+                        && clock[0] == 1
+                        && run.len() >= 12
+                        && num(&run[..4]) == 0x701,
+                )?;
+                let id = num(&head[4..]);
+                let mut time = num(&clock[4..]);
+                let mut pos = p + num(&run[8..12]);
+                check(
+                    id > 0
+                        && id <= 1 + t.names.len() as u64
+                        && pos >= p + n + 8
+                        && time < 1 << 48
+                        && num(&run[4..8]) * 12 == run.len() as u64 - 12,
+                )?;
+                for sample in run[12..].chunks_exact(12) {
+                    let dt = num(&sample[..4]);
+                    let len = num(&sample[4..8]);
+                    check(dt > 0 && len > 0 && len <= 67108864 && pos + len <= end)?;
+                    if id == 1 {
+                        t.fps = t.fps.max(((HZ + dt / 2) / dt).clamp(1, 360) as u32)
+                    }
+                    if !quick {
+                        t.rows.push(Row {
+                            pos,
+                            len: len as u32,
+                            time: time as i64,
+                            track: id as u8 - 1,
+                            key: id == 1 && num(&sample[8..]) & 0x10000 == 0,
+                        })
+                    }
+                    time += dt;
+                    pos += len;
+                }
+                t.length = t.length.max(time);
+            }
+            r.seek(SeekFrom::Start(end))?;
+        }
+    }
     t.rows.sort_unstable_by_key(|r| r.pos);
     Ok(t)
 }
@@ -335,8 +404,12 @@ fn read(path: &Path, quick: bool) -> Result<(Input, Table)> {
     let size = file.metadata()?.len();
     let mut r = BufReader::with_capacity(128 * 1024, file);
     let t = if path
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".fmp4.partial")
+        || path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
     {
         iso(&mut r, size, quick)?
     } else {

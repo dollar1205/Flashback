@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+#[path = "../src/container.rs"]
+mod container;
 #[path = "../src/mkv.rs"]
 mod mkv;
 #[path = "../src/mp4.rs"]
@@ -6,11 +9,43 @@ mod mp4;
 mod remux;
 #[path = "../src/ring.rs"]
 mod ring;
+#[allow(dead_code)]
+#[path = "../src/spool.rs"]
+mod spool;
 use ring::{Ring, Sample, HZ};
 use std::process::Command;
 // Five contiguous, decodable pictures on a sparse presentation clock. No
 // re-encoding or copying old compressed P frames into new time slots.
 fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &[Sample]) {
+    let frag = dir.join("fragment.mp4");
+    let mut fw = mp4::fragment::Writer::create(&frag, f.clone(), config.clone()).unwrap();
+    for p in source {
+        fw.put(p).unwrap();
+    }
+    fw.finish().unwrap();
+    let full = remux::duration(&frag).unwrap();
+    assert!(full > HZ);
+    let partial = dir.join("broken.fmp4.partial");
+    std::fs::copy(&frag, &partial).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
+        .unwrap();
+    file.set_len(file.metadata().unwrap().len() - 13).unwrap();
+    drop(file);
+    let recovered = remux::duration(&partial).unwrap();
+    assert!(recovered > 0 && recovered < full);
+    let saved = dir.join("recovered.mp4");
+    remux::export(&partial, &saved, 0, None).unwrap();
+    for path in [&frag, &saved] {
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(path)
+            .args(["-map", "0", "-f", "null", "-"])
+            .status()
+            .unwrap()
+            .success());
+    }
     let end = 90_000;
     let base = source[0].pts;
     let dt = HZ / u64::from(f.fps);
@@ -30,6 +65,22 @@ fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &
             }),
     );
     list.sort_by_key(|s| (s.pts, s.track));
+    let mut workers = vec![];
+    let cache = spool::Spool::new(30, 64_000_000, &mut workers).unwrap();
+    for p in &list {
+        cache.tx_for_test(p);
+    }
+    for file in ["disk.mp4", "disk.mkv"] {
+        let mut w = container::Writer::create(&dir.join(file), f.clone(), config.clone()).unwrap();
+        cache
+            .snapshot(end, 30)
+            .unwrap()
+            .export(&mut w, end, 30, vec![])
+            .unwrap();
+        w.finish().unwrap();
+    }
+    drop(cache);
+    workers.pop().unwrap().join().unwrap();
     let mut m = mkv::Writer::create(&dir.join("hold.mkv"), f.clone(), config.clone()).unwrap();
     m.write_replay(list.clone(), end).unwrap();
     let mk = m.finish().unwrap();
@@ -51,7 +102,13 @@ fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &
         remux::duration(&dir.join("cut-hold.mp4")).unwrap(),
         end - HZ / 8 - HZ / 4
     );
-    for path in ["hold.mp4", "hold.mkv", "hold-remux.mp4"] {
+    for path in [
+        "hold.mp4",
+        "hold.mkv",
+        "hold-remux.mp4",
+        "disk.mp4",
+        "disk.mkv",
+    ] {
         let duration = remux::duration(&dir.join(path)).unwrap();
         assert!(
             duration.abs_diff(end) <= 1028,

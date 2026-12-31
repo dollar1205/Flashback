@@ -97,6 +97,7 @@ extern "C" {
         vendor: u32,
         compatible: u32,
         asynchronous: u32,
+        vbr: u32,
         status: *mut crate::nv_status::Status,
     ) -> i32;
     fn fb_close(ctx: *mut c_void);
@@ -422,7 +423,13 @@ impl Camera {
             let start = |compatible: bool, asynchronous: bool| {
                 let mut encoder = Encoder(null_mut());
                 let mut status = crate::nv_status::Status::default();
-                let preset = if compatible { 4 } else { cfg.preset };
+                let preset = if compatible {
+                    4
+                } else if vendor != 0x10de {
+                    cfg.preset
+                } else {
+                    cfg.smart.preset(w, h, cfg.fps, cfg.preset)
+                };
                 let rc = fb_init(
                     &mut encoder.0,
                     d.as_raw(),
@@ -436,6 +443,7 @@ impl Camera {
                     vendor,
                     compatible as u32,
                     asynchronous as u32,
+                    cfg.smart.vbr as u32,
                     &mut status,
                 );
                 (encoder, rc, status, preset)

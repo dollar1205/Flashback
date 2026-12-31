@@ -175,7 +175,7 @@ impl Writer {
     pub fn put(&mut self, s: &Sample) -> io::Result<()> {
         self.timed(s, 0)
     }
-    fn timed(&mut self, s: &Sample, duration: u64) -> io::Result<()> {
+    pub(crate) fn timed(&mut self, s: &Sample, duration: u64) -> io::Result<()> {
         let key = s.track == 0 && s.key;
         if self.start.is_none() {
             if !key {

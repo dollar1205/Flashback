@@ -6,6 +6,8 @@ use std::{
     io::{self, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+#[path = "fragment.rs"]
+pub mod fragment;
 type Bytes = Vec<u8>;
 #[derive(Clone, Debug)]
 pub struct Format {
@@ -192,12 +194,12 @@ impl Track {
     fn write(&self, b: &mut Bytes, f: &Format, conf: &[u8], i: usize, trim: (u64, u64)) {
         let audio = i != 0;
         let full = self.duration(f, i);
-        let first = self.rows[0].pts;
+        let first = self.rows.first().map_or(0, |s| s.pts);
         let (cut, end) = trim;
         let dur = full.min(end).saturating_sub(cut);
         let delay = first.saturating_sub(cut);
         let skip = cut.saturating_sub(first);
-        if dur <= delay {
+        if dur <= delay && !self.rows.is_empty() {
             return;
         }
         atom(b, b"trak", |b| {
@@ -367,6 +369,10 @@ impl Track {
                             })
                         }
                         atom(b, b"stsc", |b| {
+                            if self.rows.is_empty() {
+                                u64b(b, 0);
+                                return;
+                            }
                             for v in [0, 1, 1, 1, 1] {
                                 u32b(b, v)
                             }

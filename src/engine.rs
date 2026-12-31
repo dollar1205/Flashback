@@ -182,6 +182,7 @@ fn disk_start(
     pipe: &Pipe,
     path: PathBuf,
     organized: bool,
+    fragmented: bool,
     f: Format,
     header: Vec<u8>,
     files: &mut Vec<JoinHandle<()>>,
@@ -202,7 +203,11 @@ fn disk_start(
                             std::fs::create_dir_all(parent)?;
                         }
                     }
-                    let mut writer = Writer::create(&path, f, header)?;
+                    let mut writer = if fragmented {
+                        Writer::Fragment(crate::mp4::fragment::Writer::create(&path, f, header)?)
+                    } else {
+                        Writer::create(&path, f, header)?
+                    };
                     while let Ok(packet) = rx.recv() {
                         writer.put(&packet)?;
                     }
@@ -233,6 +238,7 @@ fn metrics(line: String) {
     }
 }
 struct Pending {
+    cache: Option<crate::spool::Snapshot>,
     requested: Instant,
     samples: Vec<Sample>,
     until: u64,
@@ -261,7 +267,11 @@ impl Pending {
                     }
                 }
                 let mut w = Writer::create(&self.path, fmt, self.header)?;
-                w.replay(self.samples, self.until, self.seconds)?;
+                if let Some(cache) = self.cache {
+                    cache.export(&mut w, self.until, self.seconds, self.samples)?
+                } else {
+                    w.replay(self.samples, self.until, self.seconds)?
+                }
                 w.finish()
             })();
             {
@@ -525,6 +535,7 @@ impl Drop for AudioWorker {
 }
 struct Sink<'a> {
     ring: Option<Ring>,
+    cache: Option<crate::spool::Spool>,
     disk: Option<Disk>,
     disk_failed: bool,
     pending: Option<Pending>,
@@ -560,6 +571,15 @@ impl Sink<'_> {
                 self.disk_failed = true;
                 self.pipe.err(e);
             }
+        }
+        if let Some(cache) = &self.cache {
+            if cache.push(&p) {
+                self.pipe.bytes.store(cache.bytes(), Relaxed);
+                return Ok(());
+            }
+            self.cache = None;
+            self.pipe
+                .err("Диск недоступен или перегружен. Буфер заново заполняется в ОЗУ.");
         }
         if let Some(r) = &mut self.ring {
             r.push(p);
@@ -638,7 +658,24 @@ fn capture(
         ..Mode::default()
     };
     let make = || Ring::new(cfg.history_seconds(), cfg.limit_mb as usize * 1_000_000);
+    let cache = |on: bool, files: &mut Vec<JoinHandle<()>>| {
+        if !on || !cfg.disk_history {
+            return None;
+        }
+        match crate::spool::Spool::new(
+            cfg.history_seconds(),
+            cfg.limit_mb as usize * 1_000_000,
+            files,
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                pipe.err(format!("Буфер в ОЗУ. Диск недоступен — {e}"));
+                None
+            }
+        }
+    };
     let mut sink = Sink {
+        cache: cache(buffer, files),
         ring: buffer.then(make),
         disk: None,
         disk_failed: false,
@@ -648,6 +685,7 @@ fn capture(
     };
     mode.muted = cfg.start_muted && cfg.sound[2] != "off";
     let fps = cfg.fps as u64;
+    let mut guard = crate::cadence::Guard::new(fps);
     let mut rate = Cadence::new(fps, cfg.gop);
     let mut enabled = cfg.eco_buffer;
     let mut adaptive = cfg.adaptive;
@@ -676,8 +714,7 @@ fn capture(
                     match disk_start(
                         pipe,
                         filename(&cfg, false),
-                        cfg.organize,
-                        fmt.clone(),
+                        cfg.organize,cfg.fragmented&&!cfg.mkv,fmt.clone(),
                         cam.codec_config()?,
                         files,
                     ) {
@@ -736,6 +773,7 @@ fn capture(
                     Cmd::Replay => {
                         mode.buffer = !mode.buffer;
                         sink.ring = mode.buffer.then(make);
+                        sink.cache = cache(mode.buffer, files);
                         pipe.bytes.store(0, Relaxed);
                         if mode.buffer {
                             force = true
@@ -760,12 +798,25 @@ fn capture(
                         }
                         let requested = Instant::now();
                         let seconds = duration.unwrap_or(cfg.seconds);
+                        let snapshot = match sink
+                            .cache
+                            .as_ref()
+                            .map(|s| s.snapshot(now, seconds))
+                            .transpose()
+                        {
+                            Ok(s) => s,
+                            Err(e) => {
+                                pipe.err(e);
+                                continue;
+                            }
+                        };
                         let samples = sink.ring.as_ref().unwrap().last(now, seconds);
-                        if samples.is_empty() {
+                        if samples.is_empty() && snapshot.is_none() {
                             pipe.info("Буфер заполняется. Повторите через секунду.");
                             continue;
                         }
                         sink.pending = Some(Pending {
+                            cache: snapshot,
                             requested,
                             samples,
                             until: now,
@@ -824,20 +875,27 @@ fn capture(
             } else {
                 fps
             };
-            let submit = rate.decide(arrival, frame, target, force, eco);
+            let target = target.min(guard.cap);
+            let variable = eco || guard.cap < fps;
+            let submit = rate.decide(arrival, frame, target, force, variable);
             let watching = pipe.telemetry.watching.load(Relaxed);
             if submit != Submit::Hold {
-                let pts = presentation.pts(frame, fps, target, eco, HZ);
+                let pts = presentation.pts(frame, fps, target, variable, HZ);
                 let job = FrameJob {
                     slot: frame,
                     pts,
                     force: submit == Submit::Key,
                     fresh,
-                    timer: watching.then(Instant::now),
+                    timer: (watching || (cfg.smart.protect && !cam.asynchronous))
+                        .then(Instant::now),
                 };
                 if cam.asynchronous {
                     let is_key = job.force;
-                    if cam.submit(job)? {
+                    let ok = cam.submit(job)?;
+                    if cfg.smart.protect {
+                        guard.observe(frame, !ok);
+                    }
+                    if ok {
                         if is_key {
                             rate.keyframe(frame);
                         }
@@ -853,6 +911,13 @@ fn capture(
                     }
                 } else {
                     let v = cam.encode(frame, pts, job.force)?;
+                    if cfg.smart.protect {
+                        guard.observe(
+                            frame,
+                            job.timer.unwrap().elapsed().as_nanos() * u128::from(target)
+                                > 1_000_000_000,
+                        );
+                    }
                     deliver!(v, job);
                     force = false;
                 }
@@ -895,12 +960,16 @@ fn capture(
                     r.missed = rate.missed;
                     r.held = rate.held;
                     r.eco = eco;
+                    r.throttled = guard.cap < fps;
                     r.motion = if analyzing { motion.percent } else { None };
                     r.repeated = repeated;
                     r.elapsed = epoch.elapsed().as_millis() as u64;
                     r.vram = vram;
                     r.encode_us = window.take();
-                    r.history_ms = sink.ring.as_ref().map_or(0, |b| b.span_ms(now));
+                    r.history_ms = sink.cache.as_ref().map_or_else(
+                        || sink.ring.as_ref().map_or(0, |b| b.span_ms(now)),
+                        |s| s.span(now),
+                    );
                     last_report = now;
                 }
             } else if !watching && last_report != 0 {

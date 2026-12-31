@@ -1,5 +1,26 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Smart {
+    pub auto_preset: bool,
+    pub vbr: bool,
+    pub protect: bool,
+}
+impl Smart {
+    #[allow(dead_code)]
+    pub fn preset(self, w: u32, h: u32, fps: u32, manual: u32) -> u32 {
+        if !self.auto_preset {
+            return manual;
+        }
+        match u64::from(w) * u64::from(h) * u64::from(fps) {
+            0..=124416000 => 5,
+            124416001..=248832000 => 4,
+            248832001..=497664000 => 3,
+            _ => 2,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +36,9 @@ pub struct Settings {
     pub kbps: u32,
     pub hevc: bool,
     pub mkv: bool,
+    pub fragmented: bool,
+    pub disk_history: bool,
+    pub smart: Smart,
     pub av1: bool,
     pub encoder: u32,
     pub preset: u32,
@@ -40,6 +64,7 @@ pub struct Settings {
     #[serde(skip)]
     pub game_exe: String,
     pub notify: bool,
+    pub hide_window_in_capture: bool,
     pub startup: bool,
     pub arm_on_launch: bool,
     pub detect_games: bool,
@@ -57,6 +82,8 @@ pub struct Settings {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Game {
+    #[serde(default)]
+    pub tuning: Option<(u32, Smart)>,
     pub exe: String,
     pub arm: bool,
     #[serde(default)]
@@ -74,6 +101,7 @@ impl Game {
     pub fn preset(exe: String, c: &Settings) -> Self {
         Self {
             exe,
+            tuning: Some((c.preset, c.smart)),
             arm: false,
             monitor: None,
             fps: c.fps,
@@ -88,6 +116,10 @@ impl Game {
     pub fn settings(&self, c: &Settings) -> Settings {
         let mut s = c.clone();
         s.games.clear();
+        if let Some((p, t)) = self.tuning {
+            s.preset = p;
+            s.smart = t;
+        }
         s.game_exe.clone_from(&self.exe);
         s.fps = self.fps;
         s.kbps = self.kbps;
@@ -144,6 +176,9 @@ impl Default for Settings {
             kbps: 16000,
             hevc: false,
             mkv: false,
+            fragmented: false,
+            disk_history: false,
+            smart: Smart::default(),
             av1: false,
             encoder: 0,
             preset: 4,
@@ -172,6 +207,7 @@ impl Default for Settings {
             async_nvenc: false,
             game_exe: String::new(),
             notify: true,
+            hide_window_in_capture: true,
             startup: false,
             arm_on_launch: false,
             detect_games: false,
@@ -575,6 +611,38 @@ impl Mode {
 #[cfg(test)]
 mod game_tests {
     use super::*;
+    #[test]
+    fn capture_visibility_roundtrip() {
+        let mut c: Settings = serde_json::from_str(r#"{"notify":false}"#).unwrap();
+        assert!(c.hide_window_in_capture);
+        for hide in [false, true] {
+            c.hide_window_in_capture = hide;
+            let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+            assert_eq!(saved, c);
+        }
+    }
+    #[test]
+    fn tuning_migration() {
+        let mut c: Settings = serde_json::from_str(r#"{"preset":7}"#).unwrap();
+        assert!(!c.disk_history && !c.fragmented);
+        assert_eq!(c.smart.preset(3840, 2160, 120, 7), 7);
+        let game = Game::preset("GTA5.exe".into(), &c);
+        let mut old = serde_json::to_value(&game).unwrap();
+        old.as_object_mut().unwrap().remove("tuning");
+        let legacy: Game = serde_json::from_value(old).unwrap();
+        c.smart = Smart {
+            auto_preset: true,
+            vbr: true,
+            protect: true,
+        };
+        c.disk_history = true;
+        assert_eq!(legacy.settings(&c).smart, c.smart);
+        assert_eq!(game.settings(&c).smart, Smart::default());
+        assert!(game.settings(&c).disk_history);
+        assert_eq!(c.smart.preset(1920, 1080, 60, 7), 5);
+        assert_eq!(c.smart.preset(2560, 1440, 60, 7), 4);
+        assert_eq!(c.smart.preset(3840, 2160, 120, 7), 2);
+    }
     #[test]
     fn profile_and_idle() {
         let mut cfg = Settings::default();

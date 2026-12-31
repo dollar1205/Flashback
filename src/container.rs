@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub enum Writer {
+    Fragment(mp4::fragment::Writer),
     Mp4(mp4::Writer),
     Mkv(mkv::Writer),
 }
@@ -28,17 +29,20 @@ impl Writer {
                 }
                 Ok(())
             }
+            Self::Fragment(_) => Err(io::ErrorKind::InvalidInput.into()),
             Self::Mkv(w) => w.write_replay(samples, end),
         }
     }
     pub fn put(&mut self, p: &Sample) -> io::Result<()> {
         match self {
+            Self::Fragment(w) => w.put(p),
             Self::Mp4(w) => w.put(p),
             Self::Mkv(w) => w.put(p),
         }
     }
     pub fn finish(self) -> io::Result<PathBuf> {
         match self {
+            Self::Fragment(w) => w.finish(),
             Self::Mp4(w) => w.finish(),
             Self::Mkv(w) => w.finish(),
         }

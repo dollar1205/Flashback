@@ -26,6 +26,7 @@ mod pointer;
 mod probe;
 mod remux;
 mod ring;
+mod spool;
 #[cfg(windows)]
 mod system;
 mod update;

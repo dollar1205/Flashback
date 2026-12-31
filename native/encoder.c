@@ -92,7 +92,7 @@ void fb_close(Engine *e){
     free(e);
 }
 typedef NVENCSTATUS (NVENCAPI *CreateApi)(NV_ENCODE_API_FUNCTION_LIST *);
-int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps,unsigned bitrate,unsigned profile,unsigned gop,int hevc,unsigned vendor,unsigned compatible,unsigned async_requested,FbNvStatus *diag){
+int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps,unsigned bitrate,unsigned profile,unsigned gop,int hevc,unsigned vendor,unsigned compatible,unsigned async_requested,unsigned vbr,FbNvStatus *diag){
     Engine *e=calloc(1,sizeof(*e));
     *out=e;
     if(!e)return -1;
@@ -129,8 +129,8 @@ int fb_init(Engine **out,ID3D11Device *device,unsigned w,unsigned h,unsigned fps
     NV_ENC_CONFIG *cfg=&c.presetCfg;
     cfg->version=NV_ENC_CONFIG_VER;
     cfg->gopLength=fps*gop;cfg->frameIntervalP=1;
-    cfg->rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;
-    cfg->rcParams.averageBitRate=bitrate;cfg->rcParams.maxBitRate=bitrate;
+    cfg->rcParams.rateControlMode=vbr?NV_ENC_PARAMS_RC_VBR:NV_ENC_PARAMS_RC_CBR;
+    cfg->rcParams.averageBitRate=vbr?bitrate/10*7:bitrate;cfg->rcParams.maxBitRate=bitrate;
     cfg->rcParams.vbvBufferSize=bitrate;cfg->rcParams.vbvInitialDelay=bitrate/2;
     cfg->rcParams.enableLookahead=0;cfg->rcParams.lookaheadDepth=0;
     cfg->rcParams.enableTemporalAQ=0;cfg->rcParams.zeroReorderDelay=1;

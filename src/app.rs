@@ -20,6 +20,20 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
+fn window_visibility(hwnd: HWND, hide: bool) -> Result<(), String> {
+    let mode = if hide {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    if unsafe { SetWindowDisplayAffinity(hwnd, mode) } == 0 {
+        return Err(format!(
+            "Windows не изменила видимость окна в захвате. Код {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(())
+}
 const TRAY: u32 = WM_APP + 31;
 const SHOW: u32 = WM_APP + 32;
 
@@ -346,6 +360,7 @@ impl App {
         base.games.clone_from(&self.cfg.games);
         base.detect_games = self.cfg.detect_games;
         base.notify = self.cfg.notify;
+        base.hide_window_in_capture = self.cfg.hide_window_in_capture;
         base.auto_update = self.cfg.auto_update;
         base.startup = self.cfg.startup;
         base.arm_on_launch = self.cfg.arm_on_launch;
@@ -376,9 +391,19 @@ impl App {
             if startup {
                 system::startup(next.startup)?;
             }
-            if let Err(e) = next.save() {
+            let changed = next.hide_window_in_capture != self.cfg.hide_window_in_capture;
+            let visibility = if changed {
+                window_visibility(self.hwnd, next.hide_window_in_capture)
+            } else {
+                Ok(())
+            };
+            let applied = changed && visibility.is_ok();
+            if let Err(e) = visibility.and_then(|_| next.save()) {
                 if startup {
                     let _ = system::startup(self.cfg.startup);
+                }
+                if applied {
+                    window_visibility(self.hwnd, self.cfg.hide_window_in_capture)?;
                 }
                 return Err(e);
             }
@@ -772,6 +797,9 @@ impl App {
                 self.draft = None;
                 self.fit(None, GetDpiForWindow(self.hwnd));
                 self.display_timer();
+            }
+            if let Err(err) = window_visibility(self.hwnd, self.cfg.hide_window_in_capture) {
+                self.report(err, true, true);
             }
             ShowWindow(self.hwnd, SW_SHOWNORMAL);
             SetForegroundWindow(self.hwnd);
@@ -1305,6 +1333,11 @@ impl App {
                     19 => &mut c.eco_buffer,
                     20 => &mut c.adaptive.gpu,
                     22 => &mut c.resume_record,
+                    23 => &mut c.smart.auto_preset,
+                    24 => &mut c.smart.vbr,
+                    25 => &mut c.smart.protect,
+                    26 => &mut c.disk_history,
+                    27 => &mut c.hide_window_in_capture,
                     21 => &mut c.async_nvenc,
                     11 => &mut c.detect_games,
                     12 => &mut c.idle_pause,
@@ -1746,7 +1779,7 @@ pub fn run() {
         }
         let pref = 2u32;
         DwmSetWindowAttribute(hwnd, 33, (&pref as *const u32).cast(), 4);
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
         let settings = Settings::load();
         let fault = settings.as_ref().err().cloned();
         let cfg = settings.unwrap_or_default();

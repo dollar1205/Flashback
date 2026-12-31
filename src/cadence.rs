@@ -7,6 +7,69 @@ pub enum Submit {
     Key,
 }
 
+// Evaluate pressure in half-second windows. Isolated stalls never change the cap.
+pub struct Guard {
+    pub cap: u64,
+    max: u64,
+    start: u64,
+    total: u64,
+    late: u64,
+    clean: u8,
+}
+impl Guard {
+    pub fn new(fps: u64) -> Self {
+        Self {
+            cap: fps,
+            max: fps,
+            start: 0,
+            total: 0,
+            late: 0,
+            clean: 0,
+        }
+    }
+    pub fn observe(&mut self, frame: u64, late: bool) {
+        self.total += 1;
+        self.late += u64::from(late);
+        if frame - self.start < self.max.div_ceil(2) {
+            return;
+        }
+        if self.late >= 3 && self.late * 5 >= self.total {
+            self.cap = (self.cap * 4 / 5).max(u64::from(MIN_FPS)).min(self.max);
+            self.clean = 0;
+        } else if self.late == 0 {
+            self.clean += 1;
+            if self.clean >= 4 {
+                self.cap = (self.cap + self.max.div_ceil(10)).min(self.max);
+                self.clean = 0;
+            }
+        } else {
+            self.clean = 0;
+        }
+        self.total = 0;
+        self.late = 0;
+        self.start = frame;
+    }
+}
+#[test]
+fn pressure_is_bounded_and_recovers() {
+    let mut guard = Guard::new(60);
+    for i in 0..=30 {
+        guard.observe(i, i == 3)
+    }
+    assert_eq!(guard.cap, 60);
+    for i in 31..=180 {
+        guard.observe(i, true)
+    }
+    assert_eq!(guard.cap, 30);
+    for i in 181..=299 {
+        guard.observe(i, false)
+    }
+    assert_eq!(guard.cap, 30);
+    for i in 300..=800 {
+        guard.observe(i, false)
+    }
+    assert_eq!(guard.cap, 60);
+}
 pub const MIN_FPS: u32 = 30;
 pub const MAX_FPS: u32 = 360;
 pub fn resolved_fps(selected: u32, refresh: Option<u32>) -> u32 {

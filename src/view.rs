@@ -312,13 +312,19 @@ impl Panel {
                 } = num()?
             }
             Rate => c.kbps = num()?,
-            Container => c.mkv = text == "mkv",
+            Container => {
+                c.mkv = text == "mkv";
+                c.fragmented = text == "fmp4";
+            }
             Encoder => c.encoder = num()?,
             Codec => {
                 c.hevc = text == "hevc";
                 c.av1 = text == "av1";
             }
-            Preset => c.preset = num()?,
+            Preset => {
+                c.preset = num()?;
+                c.smart.auto_preset = false;
+            }
             Gop => c.gop = num()?,
             Seconds => c.seconds = num()?,
             Limit => c.limit_mb = num()?,
@@ -428,7 +434,14 @@ impl Panel {
             Rate => ("Битрейт, 1000–100000 кбит/с", c.kbps.to_string()),
             Container => (
                 "Контейнер записи и клипов",
-                if c.mkv { "mkv" } else { "mp4" }.into(),
+                if c.mkv {
+                    "mkv"
+                } else if c.fragmented {
+                    "fmp4"
+                } else {
+                    "mp4"
+                }
+                .into(),
             ),
             Encoder => ("Аппаратный кодировщик", c.encoder.to_string()),
             Codec => (
@@ -568,6 +581,10 @@ pub fn preselect(field: Field) -> Vec<(String, String)> {
             })
             .collect(),
         Container => vec![
+            (
+                "fmp4".into(),
+                "fMP4   ·   восстановление записи, клипы MP4".into(),
+            ),
             ("mp4".into(), "MP4   ·   совместимость".into()),
             ("mkv".into(), "MKV   ·   восстановление после сбоя".into()),
         ],
@@ -799,7 +816,11 @@ impl Canvas<'_> {
         );
     }
     fn toggle(&mut self, id: u8, x: i32, y: i32, w: i32, title: &str, on: bool) {
-        let hot = self.hit(Action::Toggle(id), x, y, w, 34);
+        let hot = if self.ui.page == 5 {
+            self.hit(Action::Toggle(id), x, y + 2, w, 30)
+        } else {
+            self.hit(Action::Toggle(id), x, y, w, 34)
+        };
         self.txt(
             x,
             y + 17,
@@ -882,7 +903,7 @@ impl Canvas<'_> {
         .enumerate()
         {
             let hot = self.hit(Action::Page(i), x, 62, w, 44);
-            let on = i == 5 && matches!(self.ui.page, 7 | 8 | 11 | 12)
+            let on = i == 5 && matches!(self.ui.page, 7 | 8 | 11 | 12 | 13)
                 || i == self.ui.page
                 || i == 3 && self.ui.page == 6;
             if hot && !on {
@@ -1078,7 +1099,13 @@ impl Canvas<'_> {
             128,
             140,
             "Формат",
-            if c.mkv { "MKV" } else { "MP4" },
+            if c.mkv {
+                "MKV"
+            } else if c.fragmented {
+                "fMP4"
+            } else {
+                "MP4"
+            },
         );
         self.field(Source, 26, 128, 323, "Источник видео", &src_label(c));
         self.field(Size, 365, 128, 197, "Разрешение", &dims(c));
@@ -1089,10 +1116,19 @@ impl Canvas<'_> {
             403,
             208,
             168,
-            "Битрейт CBR",
+            if c.smart.vbr {
+                "Битрейт · пик"
+            } else {
+                "Битрейт CBR"
+            },
             &format!("{} кбит/с", c.kbps),
         );
-        self.field(Preset, 587, 208, 131, "Пресет", &format!("P{}", c.preset));
+        let preset = if c.smart.auto_preset {
+            "Авто".into()
+        } else {
+            format!("P{}", c.preset)
+        };
+        self.field(Preset, 587, 208, 131, "Пресет", &preset);
         self.field(
             Seconds,
             26,
@@ -2109,14 +2145,19 @@ impl Canvas<'_> {
                 "NVENC · повтор с P4 при отказе пресета",
                 c.compatible_nvenc,
             ),
+            (
+                27,
+                "Скрывать окно Flashback на скриншотах и при демонстрации",
+                c.hide_window_in_capture,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 200 + i as i32 * 36;
+            let y = 198 + i as i32 * 31;
             self.toggle(id, 45, y, 653, label, on);
-            if i < 5 {
-                self.rect(45, y + 34, 653, 1, 0, EDGE);
+            if i < 6 {
+                self.rect(45, y + 32, 653, 1, 0, EDGE);
             }
         }
         self.button(Action::Page(7), 26, 427, 164, 42, "Игры и простой", 0);
@@ -2124,8 +2165,42 @@ impl Canvas<'_> {
         self.button(Action::Page(8), 378, 427, 164, 42, "Обновления", 0);
         self.button(Action::Page(11), 554, 427, 164, 42, "Диагностика", 3);
     }
+    fn smart_page(&mut self, c: &Settings) {
+        self.txt(26, 137, 495, 17, true, TXT, "Умная запись");
+        self.button(Action::Page(12), 548, 119, 170, 35, "Назад", 0);
+        for (i, (label, value, info)) in [
+            (
+                "Автовыбор пресета NVENC",
+                c.smart.auto_preset,
+                "P2–P5 по разрешению и частоте кадров при запуске.",
+            ),
+            (
+                "Переменный битрейт NVENC",
+                c.smart.vbr,
+                "Средний битрейт 70% от выбранного пика. Для AMD и Intel остаётся CBR.",
+            ),
+            (
+                "Защита от перегрузки",
+                c.smart.protect,
+                "При длительной перегрузке снижает FPS до 30 и плавно возвращает частоту.",
+            ),
+            (
+                "Буфер откатов на диске",
+                c.disk_history,
+                "Файлы в папке TEMP. При ошибке буфер заново заполняется в ОЗУ.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 175 + i as i32 * 77;
+            self.toggle(23 + i as u8, 26, y, 692, label, value);
+            self.txt(26, y + 40, 692, 13, false, TXT, info);
+        }
+    }
     fn adaptive_page(&mut self, c: &Settings) {
-        self.txt(26, 137, 495, 17, true, TXT, "Адаптивная частота");
+        self.txt(26, 137, 290, 17, true, TXT, "Адаптивная частота");
+        self.button(Action::Page(13), 340, 119, 194, 35, "Умная запись", 0);
         self.button(Action::Page(5), 548, 119, 170, 35, "К настройкам", 0);
         self.toggle(19, 26, 183, 692, "Экономия буфера вне игр", c.eco_buffer);
         self.toggle(
@@ -2203,6 +2278,7 @@ impl Canvas<'_> {
             }
         };
         let eco = r.eco;
+        let throttled = r.throttled;
         let motion = r.motion;
         let pending_nv = r.nvidia.is_some() && display.nvenc.is_none();
         let encode = r.encode_us.map(|(mean, _, _, _)| mean as f64 / 1000.);
@@ -2301,7 +2377,9 @@ impl Canvas<'_> {
             true,
             GREEN,
             if running {
-                if eco {
+                if throttled {
+                    "Защита от перегрузки  ·  частота временно снижена"
+                } else if eco {
                     "Буфер  ·  адаптивный FPS  ·  обновление раз в секунду"
                 } else {
                     "Полная частота  ·  обновление раз в секунду"
@@ -2496,6 +2574,7 @@ pub fn render(panel: &mut Panel, saved: &Settings, mode: Mode, bytes: usize, s: 
         8 => c.updates(&d),
         11 => c.diagnostic_page(mode, bytes),
         12 => c.adaptive_page(&d),
+        13 => c.smart_page(&d),
         9 | 10 => {
             if let Some(g) = c.ui.gallery.take() {
                 if c.ui.page == 10 && g.selected < g.items.len() {
@@ -2595,9 +2674,10 @@ mod tests {
             ..Settings::default()
         };
         let mut p = Panel::new(&c, [load("400Regular"), load("700Bold")]);
-        for i in 0..=24 {
+        for i in 0..=25 {
             p.modal = None;
             p.page = if i >= 8 { 3 } else { i % 6 };
+
             if i >= 8 {
                 p.draft.sound[2] = "default".into();
             }
@@ -2696,6 +2776,9 @@ mod tests {
                 p.draft.separate = true;
                 p.draft.tracks_only = true;
             }
+            if i == 25 {
+                p.page = 13;
+            }
             if i == 24 {
                 p.page = 12;
             }
@@ -2704,8 +2787,15 @@ mod tests {
                 p.draft.extra_keys = ["F5".into(), "Ctrl+F6".into()];
             }
             let im = render(&mut p, &c, mode, 49_500_000, 1.0);
+            if i == 25 {
+                for j in 0..4 {
+                    assert_eq!(p.at(679, 190 + 77 * j), Some(Action::Toggle(23 + j as u8)));
+                }
+            }
             if i == 5 {
-                assert_eq!(p.at(678, 360), Some(Action::Toggle(19)));
+                assert_eq!(p.at(678, 339), Some(Action::Toggle(19)));
+                assert_eq!(p.at(678, 370), Some(Action::Toggle(17)));
+                assert_eq!(p.at(678, 401), Some(Action::Toggle(27)));
             }
             if i == 21 {
                 assert_eq!(p.at(588, 130), Some(Action::Page(5)));
