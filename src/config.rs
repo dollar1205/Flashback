@@ -223,6 +223,14 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    #[allow(dead_code)]
+    pub fn resume_settings(mut self, current: &Self) -> Self {
+        self.gain = current.gain;
+        self.mic = current.mic;
+        self.eco_buffer = current.eco_buffer;
+        self.adaptive = current.adaptive;
+        self
+    }
     pub fn use_duplication(&self) -> bool {
         self.monitor_dxgi && !self.source.starts_with("win:")
     }
@@ -686,6 +694,26 @@ impl Mode {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    #[test]
+    fn resume_preserves_source_but_uses_live_settings() {
+        let old = Settings {
+            start_muted: true,
+            source: "win:test.exe|test".into(),
+            fps: 144,
+            ..Default::default()
+        };
+        let mut current = Settings::default();
+        current.gain[2] = 0;
+        current.eco_buffer = !old.eco_buffer;
+        current.adaptive.threshold = 17;
+        let next = old.resume_settings(&current);
+        assert_eq!(next.gain[2], 0);
+        assert_eq!(next.adaptive, current.adaptive);
+        assert_eq!(next.eco_buffer, current.eco_buffer);
+        assert!(next.start_muted);
+        assert_eq!(next.fps, 144);
+        assert!(next.source.starts_with("win:"));
+    }
     #[test]
     fn sleep_requires_opt_in_and_preserves_buffer_choice() {
         let cfg: Settings = serde_json::from_str("{}").unwrap();

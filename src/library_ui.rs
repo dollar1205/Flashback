@@ -286,9 +286,12 @@ pub fn trash(h: HWND, item: &Item) -> Result<bool, String> {
         }
     }
 }
-pub struct Export(std::thread::JoinHandle<std::io::Result<PathBuf>>);
+pub struct Export(std::thread::JoinHandle<std::io::Result<PathBuf>>, bool);
 impl Export {
     pub fn start(h: HWND, file: PathBuf, start: u64, end: Option<u64>) -> Result<Self, String> {
+        let recovering = file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("partial"));
         let dest = clips::output(&file, end.is_some())?;
         let hwnd = h as usize;
         std::thread::Builder::new()
@@ -300,8 +303,11 @@ impl Export {
                 }
                 r
             })
-            .map(Self)
+            .map(|job| Self(job, recovering))
             .map_err(|e| e.to_string())
+    }
+    pub fn recovering(&self) -> bool {
+        self.1
     }
     pub fn wait(self) -> Result<PathBuf, String> {
         self.0

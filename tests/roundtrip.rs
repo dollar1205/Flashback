@@ -26,6 +26,16 @@ fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &
     let full = remux::duration(&frag).unwrap();
     assert!(full > HZ);
     let partial = dir.join("broken.fmp4.partial");
+    let mut padded = std::fs::read(&frag).unwrap();
+    padded.extend([0; 32]);
+    std::fs::write(&partial, &padded).unwrap();
+    assert_eq!(remux::duration(&partial).unwrap(), full);
+    let restored = remux::export(&partial, &dir.join("tail.mp4"), 0, None).unwrap();
+    assert_eq!(remux::duration(&restored).unwrap(), full);
+    let at = padded.windows(4).position(|w| w == b"moof").unwrap();
+    padded[at] = 0;
+    std::fs::write(&partial, &padded).unwrap();
+    assert!(remux::duration(&partial).is_err());
     std::fs::copy(&frag, &partial).unwrap();
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -71,12 +81,9 @@ fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &
         cache.tx_for_test(p);
     }
     for file in ["disk.mp4", "disk.mkv"] {
+        let ready = cache.snapshot(end, 30).unwrap().resolve().unwrap();
         let mut w = container::Writer::create(&dir.join(file), f.clone(), config.clone()).unwrap();
-        cache
-            .snapshot(end, 30)
-            .unwrap()
-            .export(&mut w, end, 30, vec![])
-            .unwrap();
+        ready.export(&mut w, end, 30, vec![]).unwrap();
         w.finish().unwrap();
     }
     drop(cache);
@@ -596,4 +603,56 @@ fn day_of_packet_timestamps() {
     drop(ring);
     assert_eq!(std::sync::Arc::strong_count(&video), 1);
     assert_eq!(std::sync::Arc::strong_count(&audio), 1);
+}
+
+#[test]
+fn replay_starts_at_next_in_range_key_for_ram_and_disk() {
+    let dir = std::env::temp_dir().join(format!("fb-align-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = mp4::Format {
+        w: 320,
+        h: 240,
+        fps: 30,
+        av1: false,
+        hevc: false,
+        kbps: 128,
+        audio: vec![],
+    };
+    let mut workers = vec![];
+    let cache = spool::Spool::new(5, 8000000, &mut workers).unwrap();
+    let mut ring = Ring::new(5, 8000000);
+    for i in 0..270 {
+        let s = Sample {
+            pts: i * 1600,
+            track: 0,
+            key: i % 150 == 0,
+            data: std::sync::Arc::from([1]),
+        };
+        cache.tx_for_test(&s);
+        ring.push(s);
+    }
+    let end = 9 * HZ;
+    // Synchronize this synthetic burst before testing the nonblocking hotkey.
+    for _ in 0..1000 {
+        if cache.bytes() == 270 * 15 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let ready = cache.snapshot(end, 5).unwrap().resolve().unwrap();
+    drop(cache);
+    workers.pop().unwrap().join().unwrap();
+    for (name, src) in [("memory.mkv", None), ("disk.mkv", Some(ready))] {
+        let mut w = container::Writer::create(&dir.join(name), f.clone(), vec![1]).unwrap();
+        if let Some(snapshot) = src {
+            snapshot.export(&mut w, end, 5, vec![]).unwrap()
+        } else {
+            w.replay(ring.last(end, 5), end, 5).unwrap()
+        }
+        if let container::Writer::Mkv(m) = &w {
+            assert_eq!(m.clip_ticks(), 4 * HZ);
+        }
+        assert_eq!(remux::duration(&w.finish().unwrap()).unwrap(), 4 * HZ);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

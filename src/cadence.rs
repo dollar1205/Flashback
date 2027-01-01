@@ -247,7 +247,9 @@ impl Cadence {
         // Phase-locked integer clock. At e.g. 144 Hz, 30 FPS alternates
         // four/five slots rather than rounding down to 28.8 FPS forever.
         let due = slot * target / self.fps > self.last * target / self.fps;
-        let decision = if force || slot == 0 || slot - self.key >= self.interval {
+        // Keep periodic IDRs on the presentation grid. Explicit start/retry stays immediate.
+        let decision = if force || slot == 0 || ((!eco || due) && slot - self.key >= self.interval)
+        {
             Submit::Key
         } else if !eco || due {
             Submit::Picture
@@ -384,6 +386,34 @@ mod tests {
             assert!(end.is_none_or(|x| pts > x));
             assert!(pts.abs_diff(slot * 48000 / 165) <= 1600);
             end = Some(pts);
+        }
+    }
+    #[test]
+    fn off_grid_idr_does_not_shift_periodic_frames() {
+        for fps in [60, 144, 165] {
+            let mut c = Cadence::new(fps, 1);
+            let mut p = Presentation::default();
+            let mut prev = None;
+            let mut keys = vec![];
+            for i in 0..fps * 4 {
+                let a = c.decide(i, i, 30, i == 1, true);
+                if a == Submit::Key {
+                    c.keyframe(i);
+                    keys.push(i)
+                }
+                if a != Submit::Hold {
+                    let pts = p.pts(i, fps, 30, true, 48000);
+                    if let Some(old) = prev {
+                        assert_eq!(pts - old, 1600)
+                    }
+                    if i > 1 {
+                        prev = Some(pts)
+                    }
+                }
+            }
+            assert_eq!(keys.len(), 5);
+            assert_eq!(keys[1], 1);
+            assert!(keys[2] > fps + 1 && keys[2] <= fps + fps.div_ceil(30));
         }
     }
     #[test]

@@ -45,6 +45,7 @@ struct App {
     cfg: Settings,
     ctl: Controller,
     checking: Option<crate::update::Job>,
+    deferred_update: bool,
     release: Option<std::sync::Arc<crate::update::Release>>,
     install: Option<crate::update::Staged>,
     scan: Option<crate::library_ui::Scanner>,
@@ -288,6 +289,7 @@ impl App {
                     }
                     if !m.active() {
                         self.ctl.finished();
+                        self.try_deferred_update();
                     }
                     self.display_timer();
                     if !m.active() && !self.paused {
@@ -432,7 +434,8 @@ impl App {
         }
         self.cfg = next;
         if update_changed {
-            self.schedule_update(false);
+            self.deferred_update = false;
+            self.schedule_update(true);
         }
         if hook {
             self.last_game = 0;
@@ -455,6 +458,19 @@ impl App {
             }
         }
     }
+    fn try_deferred_update(&mut self) {
+        if self.deferred_update
+            && self.cfg.auto_update
+            && self.checking.is_none()
+            && self.install.is_none()
+            && self.can_update(true)
+        {
+            self.deferred_update = false;
+            if let Err(e) = self.check(true, true) {
+                self.report(e, true, false)
+            }
+        }
+    }
     fn can_update(&self, automatic: bool) -> bool {
         !self.mode.active()
             && !self.paused
@@ -470,7 +486,7 @@ impl App {
         if self.checking.is_some() {
             return Ok(());
         }
-        if (install || auto) && !self.can_update(auto) {
+        if install && !self.can_update(auto) {
             return Err("Сохраните настройки и остановите захват.".into());
         }
         let file = if install {
@@ -488,6 +504,7 @@ impl App {
             None
         };
         self.checking = Some(crate::update::start(self.hwnd, auto, file)?);
+        self.deferred_update = false;
         if !auto {
             self.report(
                 if install {
@@ -528,6 +545,7 @@ impl App {
                         self.report(e, true, false);
                     }
                 } else {
+                    self.deferred_update = auto && ok;
                     self.report("Доступна новая версия Flashback.", false, auto);
                 }
             }
@@ -538,7 +556,16 @@ impl App {
                         PostQuitMessage(0);
                     }
                 } else {
-                    self.report("Приложение занято. Повторите установку позже.", false, true)
+                    self.deferred_update = auto;
+                    self.report(
+                        if auto {
+                            "Обновление отложено до завершения работы."
+                        } else {
+                            "Приложение занято. Повторите установку позже."
+                        },
+                        false,
+                        true,
+                    )
                 }
             }
         }
@@ -686,19 +713,19 @@ impl App {
         }
         self.schedule_idle();
     }
+    fn resume_settings(&mut self) -> Settings {
+        self.live
+            .take()
+            .map(|b| (*b).resume_settings(&self.cfg))
+            .unwrap_or_else(|| self.cfg.clone())
+    }
     fn check_idle(&mut self) {
         if self.asleep {
             return;
         }
         let idle = self.cfg.idle_pause && crate::games::idle() >= self.cfg.idle_minutes * 60000;
         if self.paused && !self.mode.active() && (!idle || self.resume_record) {
-            let mut chosen = self
-                .live
-                .take()
-                .map(|b| *b)
-                .unwrap_or_else(|| self.cfg.clone());
-            chosen.gain = self.cfg.gain;
-            chosen.mic = self.cfg.mic;
+            let chosen = self.resume_settings();
             let record = self.resume_record;
             let buffer = self.want_buffer;
             self.begin(chosen, buffer);
@@ -717,7 +744,7 @@ impl App {
         let cmd = match act {
             A::Record | A::Arm if !self.mode.active() => {
                 let chosen = if self.paused {
-                    self.live.take().map(|b| *b)
+                    Some(self.resume_settings())
                 } else {
                     self.selected_game(unsafe { GetForegroundWindow() }, false)
                 }
@@ -826,6 +853,7 @@ impl App {
             KillTimer(self.hwnd, 1);
             ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.try_deferred_update();
     }
     fn menu(&mut self) {
         unsafe {
@@ -1516,6 +1544,7 @@ impl App {
             }
             crate::library_ui::DONE => {
                 if let Some(job) = self.export.take() {
+                    let recovered = job.recovering();
                     match job.wait() {
                         Ok(p) => {
                             if self.panel.as_ref().is_some_and(|p| p.page == 9) {
@@ -1523,7 +1552,12 @@ impl App {
                             }
                             self.report(
                                 format!(
-                                    "Сохранено · {}",
+                                    "{} · {}",
+                                    if recovered {
+                                        "Восстановлена целая часть записи"
+                                    } else {
+                                        "Сохранено"
+                                    },
                                     p.file_name().unwrap_or_default().to_string_lossy()
                                 ),
                                 false,
@@ -1533,6 +1567,7 @@ impl App {
                         Err(e) => self.report(e, true, true),
                     }
                 }
+                self.try_deferred_update();
             }
             WM_TIMER if w == 4 => {
                 if let (Some(player), Some(g)) = (
@@ -1558,7 +1593,7 @@ impl App {
             }
             crate::update::READY => self.checked(),
             WM_TIMER if w == 5 => {
-                if self.cfg.auto_update && self.can_update(true) {
+                if self.cfg.auto_update && !self.asleep && self.install.is_none() {
                     if let Err(e) = self.check(true, false) {
                         self.report(e, true, false);
                     }
@@ -1798,6 +1833,7 @@ pub fn run() {
             want_buffer: false,
             ctl: Controller::new(hwnd),
             checking: None,
+            deferred_update: false,
             release: None,
             install: None,
             scan: None,

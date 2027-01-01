@@ -149,6 +149,9 @@ impl Writer {
         })
     }
     // Replay exports already have all packets in memory. One durable write at finish.
+    pub fn clip_ticks(&self) -> u64 {
+        self.end
+    }
     pub fn replay(&mut self) {
         self.clip = true;
     }

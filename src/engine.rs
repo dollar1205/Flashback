@@ -175,7 +175,37 @@ fn filename(cfg: &Settings, clip: bool) -> PathBuf {
     dir.join(name)
         .with_extension(if cfg.mkv { "mkv" } else { "mp4" })
 }
+impl Disk {
+    fn send(&self, p: Sample) -> Result<(), String> {
+        self.tx.try_send(p).map_err(|_| {
+            self.failed.store(true, Relaxed);
+            "Запись прервана. Проверьте свободное место и скорость диска.".to_owned()
+        })
+    }
+}
+#[test]
+fn full_writer_queue_marks_interruption_before_disconnect() {
+    let (tx, rx) = sync_channel(1);
+    let disk = Disk {
+        tx,
+        failed: Arc::new(AtomicBool::new(false)),
+    };
+    let status = disk.failed.clone();
+    let p = Sample {
+        pts: 0,
+        track: 0,
+        key: true,
+        data: Arc::from([1]),
+    };
+    disk.send(p.clone()).unwrap();
+    assert!(disk.send(p).is_err());
+    drop(disk);
+    assert!(rx.recv().is_ok());
+    assert!(rx.recv().is_err());
+    assert!(status.load(Relaxed));
+}
 struct Disk {
+    failed: Arc<AtomicBool>,
     tx: SyncSender<Sample>,
 }
 fn disk_start(
@@ -190,11 +220,14 @@ fn disk_start(
     // Keep folder creation, file opens and sync_data off the capture clock.
     let capacity = (f.fps as usize + 47 * f.audio.len()).clamp(128, 512);
     let (tx, rx) = sync_channel::<Sample>(capacity);
+    let failed = Arc::new(AtomicBool::new(false));
+    let interrupted = failed.clone();
     let report = pipe.clone();
     files.push(
         thread::Builder::new()
             .name("record-writer".into())
             .spawn(move || {
+                let mut last = None;
                 let write = || -> std::io::Result<PathBuf> {
                     if let Some(parent) = path.parent() {
                         if organized {
@@ -210,14 +243,28 @@ fn disk_start(
                     };
                     while let Ok(packet) = rx.recv() {
                         writer.put(&packet)?;
+                        if packet.track == 0 {
+                            let start = last.map_or(packet.pts, |(s, _)| s);
+                            last = Some((start, packet.pts));
+                        }
                     }
                     writer.finish()
                 };
-                report.saved(write());
+                match write() {
+                    Ok(path) if interrupted.load(Relaxed) => {
+                        let span =
+                            last.map_or(0.0, |(s, t)| t.saturating_sub(s) as f64 / HZ as f64);
+                        report.err(format!(
+                            "Неполная запись · последний кадр {span:.2} с · {}",
+                            path.display()
+                        ))
+                    }
+                    result => report.saved(result),
+                }
             })
             .map_err(|e| format!("Не удалось запустить запись · {e}"))?,
     );
-    Ok(Disk { tx })
+    Ok(Disk { tx, failed })
 }
 // Diagnostics are opt-in. A session summary and one line per completed
 // replay, never a file write per frame. Do not log program names or filenames.
@@ -258,6 +305,7 @@ impl Pending {
         let fmt = f.clone();
         p.saving.store(true, Relaxed);
         files.push(thread::spawn(move || {
+            let mut span = None;
             let r = (|| {
                 if let Some(parent) = self.path.parent() {
                     if self.organized {
@@ -266,11 +314,18 @@ impl Pending {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
+                let cache = self
+                    .cache
+                    .map(crate::spool::Snapshot::resolve)
+                    .transpose()?;
                 let mut w = Writer::create(&self.path, fmt, self.header)?;
-                if let Some(cache) = self.cache {
+                if let Some(cache) = cache {
                     cache.export(&mut w, self.until, self.seconds, self.samples)?
                 } else {
                     w.replay(self.samples, self.until, self.seconds)?
+                }
+                if let Writer::Mkv(m) = &w {
+                    span = Some(m.clip_ticks());
                 }
                 w.finish()
             })();
@@ -288,7 +343,21 @@ impl Pending {
                 }
             }
             p.saving.store(false, Relaxed);
-            p.saved(r)
+            match (r, span) {
+                (Ok(file), Some(ticks)) => {
+                    let note = if ticks > u64::from(self.seconds) * HZ + 1024 {
+                        " · есть более ранние кадры"
+                    } else {
+                        ""
+                    };
+                    p.info(format!(
+                        "MKV · {:.2} с{note} · {}",
+                        ticks as f64 / HZ as f64,
+                        file.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                }
+                (result, _) => p.saved(result),
+            }
         }));
     }
 }
@@ -557,11 +626,7 @@ impl Sink<'_> {
         }
         // Ownership moves straight to the writer in record-only sessions.
         if let Some(d) = &self.disk {
-            let send = |packet| {
-                d.tx.try_send(packet).map_err(|_| {
-                    "Запись остановлена. Проверьте свободное место и скорость диска.".to_string()
-                })
-            };
+            let send = |packet| d.send(packet);
             if self.ring.is_none() {
                 return send(p);
             }
@@ -925,7 +990,7 @@ fn capture(
             // WASAPI and queued clip writes always advance, including on Hold.
             audio.drain(|a| {
                 if let Some((disk, end)) = &closing {
-                    if a.pts < *end && disk.tx.try_send(a.clone()).is_err() {
+                    if a.pts < *end && disk.send(a.clone()).is_err() {
                         pipe.err("Не удалось записать конец аудиодорожки.");
                         closing = None;
                     }
@@ -997,14 +1062,21 @@ fn capture(
             r.encode_us = window.take();
         }
     }
+    if result.is_err() {
+        if let Some(disk) = &sink.disk {
+            disk.failed.store(true, Relaxed);
+        }
+    }
     if let Err(e) = audio.finish(now) {
+        if let Some(disk) = &sink.disk {
+            disk.failed.store(true, Relaxed);
+        }
         pipe.err(e);
     }
     if let Err(e) = audio.drain(|a| {
         if let Some((disk, end)) = &closing {
             if a.pts < *end {
-                disk.tx
-                    .try_send(a.clone())
+                disk.send(a.clone())
                     .map_err(|_| "Не удалось записать конец аудиодорожки.".to_owned())?;
             }
         }

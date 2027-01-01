@@ -44,9 +44,8 @@ impl Writer {
                 .enumerate()
             {
                 Track {
-                    rows: vec![],
                     name,
-                    tail: None,
+                    ..Default::default()
                 }
                 .write(b, &f, &conf, i, (0, 0))
             }

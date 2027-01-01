@@ -216,7 +216,7 @@ fn atoms<'a>(mut b: &'a [u8], tag: &[u8]) -> Result<Vec<&'a [u8]>> {
     }
     Ok(result)
 }
-fn iso(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
+fn iso(r: &mut Input, size: u64, quick: bool, recover: bool) -> Result<Table> {
     let mut t = Table::default();
     let moov = loop {
         let p = r.stream_position()?;
@@ -331,69 +331,102 @@ fn iso(r: &mut Input, size: u64, quick: bool) -> Result<Table> {
         }
     }
     if atom(&moov, b"mvex").is_ok() {
+        let mut committed = false;
         loop {
             let p = r.stream_position()?;
-            if size.saturating_sub(p) < 16 {
+            if p == size {
                 break;
             }
-            let h = block(r, 8)?;
-            let n = num(&h[..4]);
-            if n + 8 > size - p {
-                break;
-            }
-            check(&h[4..] == b"moof" && (8..=1048576).contains(&n))?;
-            let moof = block(r, n - 8)?;
-            let h = block(r, 8)?;
-            let payload = num(&h[..4]);
-            if n + payload > size - p {
-                break;
-            }
-            check(&h[4..] == b"mdat" && payload >= 8)?;
-            let end = p + n + payload;
-            for traf in atoms(&moof, b"traf")? {
-                let head = atom(traf, b"tfhd")?;
-                let clock = atom(traf, b"tfdt")?;
-                let run = atom(traf, b"trun")?;
-                check(
-                    head.len() == 8
-                        && num(&head[..4]) == 0x20000
-                        && clock.len() == 12
-                        && clock[0] == 1
-                        && run.len() >= 12
-                        && num(&run[..4]) == 0x701,
-                )?;
-                let id = num(&head[4..]);
-                let mut time = num(&clock[4..]);
-                let mut pos = p + num(&run[8..12]);
-                check(
-                    id > 0
-                        && id <= 1 + t.names.len() as u64
-                        && pos >= p + n + 8
-                        && time < 1 << 48
-                        && num(&run[4..8]) * 12 == run.len() as u64 - 12,
-                )?;
-                for sample in run[12..].chunks_exact(12) {
-                    let dt = num(&sample[..4]);
-                    let len = num(&sample[4..8]);
-                    check(dt > 0 && len > 0 && len <= 67108864 && pos + len <= end)?;
-                    if id == 1 {
-                        t.fps = t.fps.max(((HZ + dt / 2) / dt).clamp(1, 360) as u32)
+            let checkpoint = (t.rows.len(), t.length, t.fps);
+            let parse = (|| -> Result<()> {
+                check(size.saturating_sub(p) >= 16)?;
+                let h = block(r, 8)?;
+                let n = num(&h[..4]);
+                check(n + 8 <= size - p)?;
+                check(&h[4..] == b"moof" && (8..=1048576).contains(&n))?;
+                let moof = block(r, n - 8)?;
+                let h = block(r, 8)?;
+                let payload = num(&h[..4]);
+                check(n + payload <= size - p)?;
+                check(&h[4..] == b"mdat" && payload >= 8)?;
+                let end = p + n + payload;
+                let mut cursor = p + n + 8;
+                let mut previous = 0;
+                for traf in atoms(&moof, b"traf")? {
+                    let head = atom(traf, b"tfhd")?;
+                    let clock = atom(traf, b"tfdt")?;
+                    let run = atom(traf, b"trun")?;
+                    check(
+                        head.len() == 8
+                            && num(&head[..4]) == 0x20000
+                            && clock.len() == 12
+                            && clock[0] == 1
+                            && run.len() >= 12
+                            && num(&run[..4]) == 0x701,
+                    )?;
+                    let id = num(&head[4..]);
+                    let mut time = num(&clock[4..]);
+                    let mut pos = p + num(&run[8..12]);
+                    check(
+                        id > previous
+                            && (previous != 0 || id == 1)
+                            && id <= 1 + t.names.len() as u64
+                            && pos == cursor
+                            && run.len() > 12
+                            && time < 1 << 48
+                            && num(&run[4..8]) * 12 == run.len() as u64 - 12,
+                    )?;
+                    previous = id;
+                    if !committed && id == 1 {
+                        check(num(&run[20..24]) & 0x10000 == 0)?;
                     }
-                    if !quick {
-                        t.rows.push(Row {
-                            pos,
-                            len: len as u32,
-                            time: time as i64,
-                            track: id as u8 - 1,
-                            key: id == 1 && num(&sample[8..]) & 0x10000 == 0,
-                        })
+                    for sample in run[12..].chunks_exact(12) {
+                        let dt = num(&sample[..4]);
+                        let len = num(&sample[4..8]);
+                        check(dt > 0 && len > 0 && len <= 67108864 && pos + len <= end)?;
+                        if id == 1 {
+                            t.fps = t.fps.max(((HZ + dt / 2) / dt).clamp(1, 360) as u32)
+                        }
+                        if !quick {
+                            t.rows.push(Row {
+                                pos,
+                                len: len as u32,
+                                time: time as i64,
+                                track: id as u8 - 1,
+                                key: id == 1 && num(&sample[8..]) & 0x10000 == 0,
+                            })
+                        }
+                        time += dt;
+                        pos += len;
                     }
-                    time += dt;
-                    pos += len;
+                    cursor = pos;
+                    t.length = t.length.max(time);
                 }
-                t.length = t.length.max(time);
+                check(previous > 0 && cursor == end)?;
+                r.seek(SeekFrom::Start(end))?;
+                Ok(())
+            })();
+            if let Err(e) = parse {
+                if !recover
+                    || !committed
+                    || !matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    )
+                {
+                    return Err(e);
+                }
+                // Never keep rows or duration from a partially validated fragment.
+                t.rows.truncate(checkpoint.0);
+                t.length = checkpoint.1;
+                t.fps = checkpoint.2;
+                break;
             }
-            r.seek(SeekFrom::Start(end))?;
+            committed = true;
+        }
+        check(committed)?;
+        if quick {
+            return Ok(t);
         }
     }
     t.rows.sort_unstable_by_key(|r| r.pos);
@@ -411,7 +444,13 @@ fn read(path: &Path, quick: bool) -> Result<(Input, Table)> {
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
     {
-        iso(&mut r, size, quick)?
+        iso(
+            &mut r,
+            size,
+            quick,
+            path.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("partial")),
+        )?
     } else {
         matroska(&mut r, size, quick)?
     };

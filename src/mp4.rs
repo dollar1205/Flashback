@@ -167,18 +167,129 @@ impl Params {
         Ok(c)
     }
 }
-struct Index {
-    offset: u64,
-    pts: u64,
-    len: u32,
-    key: bool,
+// Each column is already in MP4 byte order. Small clips stay in memory;
+// long recordings flush whole pages on the existing writer thread.
+#[derive(Default)]
+struct Column {
+    page: Bytes,
+    spill: Option<File>,
+    bytes: u32,
 }
+impl Column {
+    fn push(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.page.len() >= 128 * 1024 {
+            if self.spill.is_none() {
+                self.spill = Some(index_file()?)
+            }
+            self.spill.as_mut().unwrap().write_all(&self.page)?;
+            self.page.clear();
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(data.len() as u32)
+            .ok_or_else(|| bad("Индекс MP4 слишком велик."))?;
+        self.page.extend_from_slice(data);
+        Ok(())
+    }
+    fn emit(&mut self, out: &mut impl Write, tag: &[u8; 4], width: u32) -> io::Result<()> {
+        let size = self.bytes + if tag == b"stsz" { 20 } else { 16 };
+        out.write_all(&size.to_be_bytes())?;
+        out.write_all(tag)?;
+        out.write_all(&[0; 4])?;
+        if tag == b"stsz" {
+            out.write_all(&[0; 4])?
+        }
+        out.write_all(&(self.bytes / width).to_be_bytes())?;
+        if let Some(mut f) = self.spill.take() {
+            f.rewind()?;
+            let n = io::copy(&mut f, out)?;
+            if n + self.page.len() as u64 != u64::from(self.bytes) {
+                return Err(bad("Индекс MP4 неполный."));
+            }
+        }
+        out.write_all(&self.page)
+    }
+}
+fn index_file() -> io::Result<File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ID: AtomicU64 = AtomicU64::new(0);
+    let mut opt = OpenOptions::new();
+    opt.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opt.custom_flags(0x04000000).share_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opt.mode(0o600);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "Flashback-index-{}-{}.tmp",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let f = opt.open(&path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(path)?;
+    Ok(f)
+}
+#[derive(Default)]
 struct Track {
-    tail: Option<u32>,
-    rows: Vec<Index>,
     name: String,
+    tail: Option<u32>,
+    first: u64,
+    last: Option<u64>,
+    run: u32,
+    delta: u32,
+    times: Column,
+    keys: Column,
+    sizes: Column,
+    offsets: Column,
 }
 impl Track {
+    fn flush_run(&mut self) -> io::Result<()> {
+        if self.run > 0 {
+            self.times.push(&self.run.to_be_bytes())?;
+            self.times.push(&self.delta.to_be_bytes())?;
+            self.run = 0;
+        }
+        Ok(())
+    }
+    fn tick(&mut self, dt: u32) -> io::Result<()> {
+        if self.delta != dt {
+            self.flush_run()?;
+            self.delta = dt;
+        }
+        self.run += 1;
+        Ok(())
+    }
+    fn append(&mut self, pts: u64, pos: u64, len: u32, key: bool) -> io::Result<()> {
+        if let Some(prev) = self.last {
+            if pts <= prev {
+                return Err(bad("Ошибка времени кадра."));
+            }
+            self.tick((pts - prev).min(u32::MAX as u64) as u32)?;
+        } else {
+            self.first = pts;
+        }
+        self.last = Some(pts);
+        self.sizes.push(&len.to_be_bytes())?;
+        self.offsets.push(&pos.to_be_bytes())?;
+        if key {
+            self.keys.push(&(self.sizes.bytes / 4).to_be_bytes())?
+        }
+        Ok(())
+    }
+    fn tables(&mut self, out: &mut impl Write, i: usize) -> io::Result<()> {
+        self.times.emit(out, b"stts", 8)?;
+        if i == 0 {
+            self.keys.emit(out, b"stss", 4)?
+        }
+        self.sizes.emit(out, b"stsz", 4)?;
+        self.offsets.emit(out, b"co64", 8)
+    }
     fn last_duration(&self, f: &Format, i: usize) -> u32 {
         if i == 0 {
             self.tail.unwrap_or(HZ as u32 / f.fps)
@@ -187,21 +298,22 @@ impl Track {
         }
     }
     fn duration(&self, f: &Format, i: usize) -> u64 {
-        self.rows
-            .last()
-            .map_or(0, |r| r.pts + self.last_duration(f, i) as u64)
+        self.last
+            .map_or(0, |pts| pts + self.last_duration(f, i) as u64)
     }
     fn write(&self, b: &mut Bytes, f: &Format, conf: &[u8], i: usize, trim: (u64, u64)) {
         let audio = i != 0;
         let full = self.duration(f, i);
-        let first = self.rows.first().map_or(0, |s| s.pts);
+        let first = self.first;
         let (cut, end) = trim;
         let dur = full.min(end).saturating_sub(cut);
         let delay = first.saturating_sub(cut);
         let skip = cut.saturating_sub(first);
-        if dur <= delay && !self.rows.is_empty() {
+        if dur <= delay && self.last.is_some() {
             return;
         }
+        let mut parents = [0usize; 4];
+        parents[0] = b.len();
         atom(b, b"trak", |b| {
             atom(b, b"tkhd", |b| {
                 u32b(b, 0x01000000 | if i <= 1 { 3 } else { 2 });
@@ -233,6 +345,7 @@ impl Track {
                     })
                 })
             }
+            parents[1] = b.len();
             atom(b, b"mdia", |b| {
                 atom(b, b"mdhd", |b| {
                     u32b(b, 0x01000000);
@@ -249,6 +362,7 @@ impl Track {
                     b.extend(self.name.as_bytes());
                     b.push(0)
                 });
+                parents[2] = b.len();
                 atom(b, b"minf", |b| {
                     if audio {
                         atom(b, b"smhd", |b| b.extend([0; 8]))
@@ -265,6 +379,7 @@ impl Track {
                             atom(b, b"url ", |b| u32b(b, 1))
                         })
                     });
+                    parents[3] = b.len();
                     atom(b, b"stbl", |b| {
                         atom(b, b"stsd", |b| {
                             u32b(b, 0);
@@ -337,64 +452,50 @@ impl Track {
                                 )
                             }
                         });
-                        atom(b, b"stts", |b| {
-                            let mut runs = Vec::<(u32, u32)>::new();
-                            for (j, v) in self.rows.iter().enumerate() {
-                                let dt =
-                                    self.rows.get(j + 1).map_or(self.last_duration(f, i), |n| {
-                                        n.pts.saturating_sub(v.pts).clamp(1, u32::MAX as u64) as u32
-                                    });
-                                if let Some((n, _)) = runs.last_mut().filter(|r| r.1 == dt) {
-                                    *n += 1
-                                } else {
-                                    runs.push((1, dt))
-                                }
-                            }
-                            u32b(b, 0);
-                            u32b(b, runs.len() as u32);
-                            for (n, dt) in runs {
-                                u32b(b, n);
-                                u32b(b, dt)
-                            }
-                        });
-                        if !audio {
-                            atom(b, b"stss", |b| {
-                                u32b(b, 0);
-                                u32b(b, self.rows.iter().filter(|r| r.key).count() as u32);
-                                for (j, v) in self.rows.iter().enumerate() {
-                                    if v.key {
-                                        u32b(b, j as u32 + 1)
-                                    }
-                                }
-                            })
-                        }
                         atom(b, b"stsc", |b| {
-                            if self.rows.is_empty() {
+                            if self.last.is_none() {
+                                u64b(b, 0)
+                            } else {
+                                for v in [0, 1, 1, 1, 1] {
+                                    u32b(b, v)
+                                }
+                            }
+                        });
+                        if self.last.is_none() {
+                            // Initialization segment of a fragmented movie.
+                            atom(b, b"stts", |b| u64b(b, 0));
+                            if !audio {
+                                atom(b, b"stss", |b| u64b(b, 0));
+                            }
+                            atom(b, b"stsz", |b| {
                                 u64b(b, 0);
-                                return;
-                            }
-                            for v in [0, 1, 1, 1, 1] {
-                                u32b(b, v)
-                            }
-                        });
-                        atom(b, b"stsz", |b| {
-                            u64b(b, 0);
-                            u32b(b, self.rows.len() as u32);
-                            for r in &self.rows {
-                                u32b(b, r.len)
-                            }
-                        });
-                        atom(b, b"co64", |b| {
-                            u32b(b, 0);
-                            u32b(b, self.rows.len() as u32);
-                            for r in &self.rows {
-                                u64b(b, r.offset)
-                            }
-                        });
+                                u32b(b, 0)
+                            });
+                            atom(b, b"co64", |b| u64b(b, 0));
+                        }
                     })
                 })
             })
         });
+        // Sample tables are the final children of stbl, minf, mdia and trak.
+        // Include their streamed bytes in all four ancestor box sizes.
+        if self.last.is_some() {
+            let extra = self.table_len(i);
+            for pos in parents {
+                let n = (b.len() - pos) as u64 + extra;
+                b[pos..pos + 4].copy_from_slice(&(n as u32).to_be_bytes());
+            }
+        }
+    }
+    fn table_len(&self, i: usize) -> u64 {
+        52 + u64::from(self.times.bytes)
+            + u64::from(self.sizes.bytes)
+            + u64::from(self.offsets.bytes)
+            + if i == 0 {
+                16 + u64::from(self.keys.bytes)
+            } else {
+                0
+            }
     }
 }
 pub struct Writer {
@@ -442,9 +543,8 @@ impl Writer {
         let tracks = std::iter::once("Flashback".into())
             .chain(fmt.audio.iter().cloned())
             .map(|name| Track {
-                rows: vec![],
                 name,
-                tail: None,
+                ..Default::default()
             })
             .collect();
         Ok(Self {
@@ -483,16 +583,8 @@ impl Writer {
             .tracks
             .get_mut(track)
             .ok_or_else(|| bad("Нет такой дорожки."))?;
-        if t.rows.last().is_some_and(|r| r.pts >= pts) {
-            return Err(bad("Ошибка времени кадра."));
-        }
+        t.append(pts, self.pos, data.len() as u32, key && track == 0)?;
         self.out.write_all(data)?;
-        t.rows.push(Index {
-            offset: self.pos,
-            pts,
-            len: data.len() as u32,
-            key,
-        });
         self.pos += data.len() as u64;
         Ok(())
     }
@@ -511,8 +603,8 @@ impl Writer {
         // stts already measures each picture to its successor. At the end
         // of a VFR clip, hold the last image to the hotkey / edit point.
         if self.clip.is_some() {
-            if let Some(last) = self.tracks[0].rows.last() {
-                let tail = trim.1.saturating_sub(last.pts);
+            if let Some(last) = self.tracks[0].last {
+                let tail = trim.1.saturating_sub(last);
                 if tail > 0 && tail <= u32::MAX as u64 {
                     self.tracks[0].tail = Some(tail as u32);
                 }
@@ -544,13 +636,30 @@ impl Writer {
                 b.extend([0; 24]);
                 u32b(b, self.tracks.len() as u32 + 1)
             });
-            for (i, t) in self.tracks.iter().enumerate() {
-                if !t.rows.is_empty() {
-                    t.write(b, f, &self.conf, i, trim)
-                }
-            }
         });
+        let mut headers = Vec::with_capacity(self.tracks.len());
+        let mut total = b.len() as u64;
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            if t.last.is_none() {
+                continue;
+            }
+            t.tick(t.last_duration(f, i))?;
+            t.flush_run()?;
+            let mut h = vec![];
+            t.write(&mut h, f, &self.conf, i, trim);
+            if h.is_empty() {
+                continue;
+            }
+            total += h.len() as u64 + t.table_len(i);
+            headers.push((i, h));
+        }
+        let size = u32::try_from(total).map_err(|_| bad("Индекс MP4 слишком велик."))?;
+        b[..4].copy_from_slice(&size.to_be_bytes());
         self.out.write_all(&b)?;
+        for (i, h) in headers {
+            self.out.write_all(&h)?;
+            self.tracks[i].tables(&mut self.out, i)?;
+        }
         self.out.seek(SeekFrom::Start(self.header + 8))?;
         self.out
             .write_all(&(self.pos - self.header).to_be_bytes())?;
@@ -568,6 +677,20 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spill_writes_all_offsets_in_order() {
+        let mut col = Column::default();
+        for n in 0..40000u64 {
+            col.push(&n.to_be_bytes()).unwrap();
+        }
+        assert!(col.spill.is_some() && col.page.len() <= 128 * 1024);
+        let mut out = vec![];
+        col.emit(&mut out, b"co64", 8).unwrap();
+        assert_eq!(out.len(), 320016);
+        for (i, val) in out[16..].chunks_exact(8).enumerate() {
+            assert_eq!(val, (i as u64).to_be_bytes());
+        }
+    }
     #[test]
     fn split() {
         assert_eq!(

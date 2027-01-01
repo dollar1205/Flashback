@@ -96,7 +96,20 @@ impl Segment {
     }
 }
 pub struct Snapshot(Receiver<Vec<Segment>>);
+pub struct Ready(Vec<Segment>);
 impl Snapshot {
+    pub fn resolve(self) -> io::Result<Ready> {
+        let parts = self
+            .0
+            .recv()
+            .map_err(|_| io::Error::other("Ошибка чтения буфера"))?;
+        if parts.is_empty() {
+            return Err(io::Error::other("Буфер ещё пуст"));
+        }
+        Ok(Ready(parts))
+    }
+}
+impl Ready {
     pub fn export(
         self,
         w: &mut Writer,
@@ -104,10 +117,15 @@ impl Snapshot {
         seconds: u32,
         tail: Vec<Sample>,
     ) -> io::Result<()> {
-        let parts = self
-            .0
-            .recv()
-            .map_err(|_| io::Error::other("Ошибка чтения буфера"))?;
+        let mut parts = self.0;
+        if matches!(w, Writer::Mkv(_)) {
+            let i = crate::container::mkv_start(
+                parts.iter().enumerate().map(|(i, p)| (i, p.start)),
+                end,
+                seconds,
+            );
+            parts.drain(..i);
+        }
         let start = parts
             .first()
             .ok_or_else(|| io::Error::other("Буфер ещё пуст"))?
@@ -240,6 +258,14 @@ impl Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_snapshot_fails_before_output_creation() {
+        let mut workers = vec![];
+        let s = Spool::new(5, 1024, &mut workers).unwrap();
+        assert!(s.snapshot(HZ, 5).unwrap().resolve().is_err());
+        drop(s);
+        workers.pop().unwrap().join().unwrap();
+    }
     #[test]
     fn immutable_snapshot_survives_rotation_and_shutdown() {
         let mut workers = vec![];

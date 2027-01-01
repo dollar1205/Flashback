@@ -139,10 +139,10 @@ jobs:
         with:
           name: windows-tests
           path: tests-win
-      - name: Test timing, foreground events and the NVENC meter on Windows
+      - name: Test timing, recording queues, MP4 index, resume and GPU telemetry on Windows
         shell: bash
         run: |
-          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy video::motion_tests::
+          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy video::motion_tests:: config::recovery_tests:: engine::full_writer_queue mp4::tests::spill_writes spool::tests::
       - name: Check public attestation with the native Windows verifier
         working-directory: dist
         run: python ../tools/check-release.py
