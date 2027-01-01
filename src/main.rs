@@ -36,7 +36,9 @@ mod view;
 mod voice;
 #[cfg(windows)]
 fn main() {
-    app::run()
+    if !update::run_installer() {
+        app::run()
+    }
 }
 #[cfg(not(windows))]
 fn main() {

@@ -75,6 +75,8 @@ jobs:
           cargo +1.88.0 test --locked
           cargo +1.88.0 test --locked --test roundtrip -- --ignored
           bash tools/build-win64.sh
+          export FLASHBACK_VERIFIER_SHA256=$(sha256sum dist/FlashbackVerify.exe | cut -d' ' -f1)
+          export FLASHBACK_VERIFIER_BYTES=$(stat -c %s dist/FlashbackVerify.exe)
           cargo +1.88.0 test --locked --target x86_64-pc-windows-gnu --bin flashback --no-run
           cp target/x86_64-pc-windows-gnu/debug/deps/flashback-*.exe flashback-tests.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -142,7 +144,7 @@ jobs:
       - name: Test timing, recording queues, MP4 index, resume and GPU telemetry on Windows
         shell: bash
         run: |
-          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy video::motion_tests:: config::recovery_tests:: engine::full_writer_queue mp4::tests::spill_writes spool::tests::
+          ./tests-win/flashback-tests.exe --test-threads=1 cadence:: diagnostics:: nvml:: games:: config::tests::economy video::motion_tests:: config::recovery_tests:: engine::full_writer_queue mp4::tests::spill_writes spool::tests:: update::tests::
       - name: Check public attestation with the native Windows verifier
         working-directory: dist
         run: python ../tools/check-release.py

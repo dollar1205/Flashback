@@ -123,3 +123,34 @@ else:
             except (OSError,AssertionError) as err:
                 print('Reference comparison unavailable:',err)
     tray(exe,tag)
+
+# A copied Windows test binary acts as the installed app and its backup.
+# Feed the real signed release, force trial failure and verify exact rollback.
+import shutil
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp).resolve()
+    app=folder/'Flashback.exe'
+    shutil.copyfile(exe.parent.parent/'tests-win'/'flashback-tests.exe',app)
+    shutil.copyfile(exe,folder/'candidate.exe')
+    shutil.copyfile(verifier,folder/verifier.name)
+    (folder/'proof.json').write_bytes(bundle)
+    original=sha256(app.read_bytes()).digest()
+    env={**os.environ,'LOCALAPPDATA':str(folder),'FB_TEST_HASH':digest}
+    subprocess.run([str(app),'--exact','update::platform::signed_handoff_parent','--ignored'],
+                   cwd=folder,env=env,check=True,timeout=90)
+    for _ in range(450):
+        if (folder/'rollback.ok').exists():
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError('Installer did not confirm rollback')
+    assert sha256(app.read_bytes()).digest()==original
+    assert not list(folder.glob('*.pending.exe'))
+    for backup in folder.glob('*.previous.exe'):
+        for _ in range(100):
+            try:
+                backup.unlink()
+                break
+            except PermissionError:
+                time.sleep(0.1)
+print('Verified signed handoff, replacement after parent exit and rollback')
