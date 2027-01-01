@@ -234,6 +234,13 @@ impl Spool {
     pub fn tx_for_test(&self, p: &Sample) {
         self.tx.send(Work::Packet(p.clone())).unwrap();
     }
+    #[cfg(test)]
+    pub fn wait_until_drained_for_test(&self) {
+        // A FIFO reply acknowledges all packets sent by the synthetic producer.
+        let (tx, rx) = channel();
+        self.tx.send(Work::Snap(0, tx)).unwrap();
+        drop(rx.recv().unwrap());
+    }
     pub fn push(&self, p: &Sample) -> bool {
         self.tx.try_send(Work::Packet(p.clone())).is_ok()
     }
@@ -265,6 +272,24 @@ mod tests {
         assert!(s.snapshot(HZ, 5).unwrap().resolve().is_err());
         drop(s);
         workers.pop().unwrap().join().unwrap();
+    }
+    #[test]
+    fn snapshot_after_burst_larger_than_queue() {
+        let mut workers = vec![];
+        let s = Spool::new(30, 64_000_000, &mut workers).unwrap();
+        for i in 0..256 {
+            s.tx_for_test(&Sample {
+                track: 0,
+                key: i % 60 == 0,
+                pts: i * HZ / 60,
+                data: Arc::from([i as u8]),
+            });
+        }
+        s.wait_until_drained_for_test();
+        let ready = s.snapshot(5 * HZ, 30).unwrap().resolve().unwrap();
+        drop(s);
+        workers.pop().unwrap().join().unwrap();
+        drop(ready);
     }
     #[test]
     fn immutable_snapshot_survives_rotation_and_shutdown() {

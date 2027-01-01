@@ -80,6 +80,7 @@ fn quiet_ends(dir: &std::path::Path, f: &mp4::Format, config: Vec<u8>, source: &
     for p in &list {
         cache.tx_for_test(p);
     }
+    cache.wait_until_drained_for_test();
     for file in ["disk.mp4", "disk.mkv"] {
         let ready = cache.snapshot(end, 30).unwrap().resolve().unwrap();
         let mut w = container::Writer::create(&dir.join(file), f.clone(), config.clone()).unwrap();
@@ -632,13 +633,8 @@ fn replay_starts_at_next_in_range_key_for_ram_and_disk() {
         ring.push(s);
     }
     let end = 9 * HZ;
-    // Synchronize this synthetic burst before testing the nonblocking hotkey.
-    for _ in 0..1000 {
-        if cache.bytes() == 270 * 15 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    cache.wait_until_drained_for_test();
+    assert_eq!(cache.bytes(), 270 * 15);
     let ready = cache.snapshot(end, 5).unwrap().resolve().unwrap();
     drop(cache);
     workers.pop().unwrap().join().unwrap();
